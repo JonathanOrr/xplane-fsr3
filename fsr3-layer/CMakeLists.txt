@@ -1,6 +1,6 @@
 # VK_LAYER_XPLANE_fsr3: AMD FSR 3.1 in place of X-Plane 12's FSR 1 EASU pass. See README.md.
 cmake_minimum_required(VERSION 3.20)
-project(xp_fsr3_layer VERSION 0.1.2 LANGUAGES CXX C)
+project(xp_fsr3_layer VERSION 0.1.3 LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -67,6 +67,13 @@ set_tests_properties(shader_classify PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME portable COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_portable.py $<TARGET_FILE:VkLayer_xplane_fsr3>)
 add_executable(fake_xplane tests/fake_xplane.cpp)
 target_link_libraries(fake_xplane PRIVATE Vulkan::Vulkan pthread)
+# A surface for the swapchain: VK_EXT_headless_surface is not implemented by every driver (NVIDIA
+# does not), so with X11 available the harness can also test on those.
+find_package(X11 QUIET)
+if(X11_X11_LIB)
+    target_compile_definitions(fake_xplane PRIVATE FAKE_X11)
+    target_link_libraries(fake_xplane PRIVATE ${X11_X11_LIB})
+endif()
 target_compile_options(fake_xplane PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 # Extract the two shaders the harness needs from the installed archives (read only).
 add_custom_command(

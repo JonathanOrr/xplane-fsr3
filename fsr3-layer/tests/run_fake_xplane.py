@@ -17,6 +17,12 @@ Cases (each with the Khronos validation layer when it is unpacked in third_party
             jitter without FSR 3.1, so jitter left on shakes the picture (seen live in 0.1.x).
   split_rev the two buffers submitted in the wrong order, without validation (Lavapipe only): the
             layer must report the read as "missing" (negative control for its submission-order check).
+  no_flags  replace, with the frame's command buffers begun with no usage flags: every EASU must still
+            be replaced (the layer's rule is one submission per recording, not the ONE_TIME_SUBMIT hint).
+  simul_use replace, with SIMULTANEOUS_USE, which X-Plane 12.4.4-r2 with the NVIDIA driver sets on every
+            command buffer: every EASU must still be replaced.
+  simul_double the same with one recording submitted twice: the layer must notice and stop replacing
+            anything for the rest of the run (negative control for the layer's own requirement).
 Checks: no validation errors; the layer engaged every frame after the first; on the moving wall
 FSR beats EASU and the flipped control is worse than correct vectors; observe leaves the output
 byte-identical to baseline. Uploaded (unjittered) cases: the static panel is reported, not checked,
@@ -94,7 +100,15 @@ with tempfile.TemporaryDirectory() as tmp:
                             # MSAA on: X-Plane's multisampled SSR instead of the regular one. FSR 3.1 must
                             # step aside and say why (validation off: the MSAA dispatch is recorded
                             # without bindings into a buffer that is never submitted).
-                            ('msaa', dict(layer, XP_FSR3='replace'), ['--msaa-ssr', str(build / 'xp/ssr_deferred_2.spv')])]
+                            ('msaa', dict(layer, XP_FSR3='replace'), ['--msaa-ssr', str(build / 'xp/ssr_deferred_2.spv')]),
+                            # How the frame's command buffers are begun. X-Plane 12.4.4-b4 with RADV passes
+                            # ONE_TIME_SUBMIT, 12.4.4-r2 with the NVIDIA driver SIMULTANEOUS_USE, and other
+                            # builds nothing: the layer's rule is that a recording reaches the queue once,
+                            # which it checks at submission, so all three must work. Submitting one recording
+                            # twice is what it cannot follow (fake_xplane sets the flag --double-submit needs).
+                            ('no_flags', dict(layer, XP_FSR3='replace'), ['--no-usage-flags']),
+                            ('simul_use', dict(layer, XP_FSR3='replace'), ['--simultaneous-use']),
+                            ('simul_double', dict(layer, XP_FSR3='replace'), ['--double-submit', '24'])]
                            + ([('split_rev', dict(layer, XP_FSR3='replace'), ['--split-reversed'])] if lavapipe else [])):
         out = tmp / case
         out.mkdir()
@@ -128,6 +142,27 @@ with tempfile.TemporaryDirectory() as tmp:
         failures.append('msaa: EASU replaced, or the MSAA scene SSR not noticed')
     if not any(e['event'] == 'easu_unchanged' and e.get('reason') == 'msaa' for e in msaa['log']):
         failures.append(f"msaa: refusals {sorted({e.get('reason') for e in msaa['log'] if e['event'] == 'easu_unchanged'})}, expected msaa")
+    # Command buffer usage flags: the layer's requirement is that a recording reaches the queue once,
+    # which it checks where it can see it, not from the hints in the usage flags.
+    nf, su, ds = cases['no_flags'], cases['simul_use'], cases['simul_double']
+    refused = lambda r: [e for e in r['log'] if e['event'] in ('easu_unchanged', 'easu_unusable', 'ssr_unusable')]
+    for name in ('no_flags', 'simul_use'):
+        r = cases[name]
+        if refused(r):
+            failures.append(f'{name}: the layer refused command buffers it should replace: {refused(r)[:3]}')
+        if not any(e['event'] == 'easu_replaced' for e in r['log']):
+            failures.append(f'{name}: EASU never replaced')
+        for k in ('psnr_wall', 'psnr_panel'):
+            if abs(r[k] - fsr[k]) > 0.2:
+                failures.append(f"{name}: {k} {r[k]:.2f} dB vs {fsr[k]:.2f} dB with ONE_TIME_SUBMIT")
+    aside = [e for e in ds['log'] if e['event'] == 'stepped_aside']
+    if not aside:
+        failures.append('simul_double: the layer replaced EASU in a recording that reached the queue twice')
+    if not any(e.get('reason') == 'command_buffer_submitted_twice' for e in refused(ds)):
+        failures.append(f"simul_double: refusal reasons {sorted({e.get('reason') for e in refused(ds)})}, "
+                        'expected command_buffer_submitted_twice')
+    if ds['image'] != base['image']:
+        failures.append('simul_double: after stepping aside the output still differs from X-Plane\'s EASU')
     if cases['observe']['image'] != base['image']:
         failures.append('observe: output differs from baseline')
     if not any(e['event'] == 'easu_unchanged' and e.get('reason') == 'observe_mode' for e in cases['observe']['log']):
@@ -194,6 +229,11 @@ with tempfile.TemporaryDirectory() as tmp:
     telemetry = [e for e in fsr['log'] if e['event'] == 'telemetry']
     if not telemetry or abs(telemetry[-1]['fov_y'] - 1.0471976) > 1e-4:
         failures.append(f'telemetry: fov_y {telemetry[-1]["fov_y"] if telemetry else None}, expected 1.0471976')
+    # The counters are atomics into a device local buffer copied out afterwards: a broken copy or a
+    # shader that stopped counting shows up here as zeros, while the matrices would still read fine.
+    last = telemetry[-1] if telemetry else {}
+    if not 0 < last.get('local_pixels', 0) <= 640 * 360:
+        failures.append(f'telemetry: local_pixels {last.get("local_pixels")}, expected ~57600 (the cockpit quarter)')
 
 print('FAIL\n  ' + '\n  '.join(failures) if failures else 'PASS')
 sys.exit(1 if failures else 0)

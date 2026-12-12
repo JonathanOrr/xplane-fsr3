@@ -75,57 +75,78 @@ layout(push_constant) uniform Push {
     uint  havePrevious;  // 0 on the first pass: proj[slot ^ 1] is not written yet
 } pc;
 
+// Workgroup sums of the two telemetry counters. The counts are diagnostics only, and one global
+// address hit by every pixel is what the pass cannot afford: host visible memory is system memory on
+// NVIDIA, where each atomicAdd then crosses PCIe. One atomic per counter per 8x8 block keeps the
+// counts exact at 1/64th of the traffic.
+shared uint skySum;
+shared uint localSum;
+
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p, pc.size)))
-        return;
-    int  e     = pc.eye;
-    float d    = FETCH(gbuffer_pos, p).x;
-    uint flags = FETCH(gbuffer_vel, p).x;
-    bool sky   = d == 0.0;
-
-    vec2 ray = (vec2(p) + 0.5) * g.u_viewport_size.zw * g.u_proj_coefficients[e].xy + g.u_proj_coefficients[e].zw;
-    vec4 view;
-    if (sky)
+    if (gl_LocalInvocationIndex == 0u)
+        skySum = 0u, localSum = 0u;
+    bool  inside = !any(greaterThanEqual(p, pc.size));
+    uint  skyHere = 0u, localHere = 0u;
+    if (inside)
     {
-        view = vec4(ray, -1.0, 0.0);  // a direction: only the rotation of the reprojection applies
+        int  e     = pc.eye;
+        float d    = FETCH(gbuffer_pos, p).x;
+        uint flags = FETCH(gbuffer_vel, p).x;
+        bool sky   = d == 0.0;
+
+        vec2 ray = (vec2(p) + 0.5) * g.u_viewport_size.zw * g.u_proj_coefficients[e].xy + g.u_proj_coefficients[e].zw;
+        vec4 view;
+        if (sky)
+        {
+            view = vec4(ray, -1.0, 0.0);  // a direction: only the rotation of the reprojection applies
+        }
+        else
+        {
+            vec4 ci = g.u_clip_info[e];
+            float z = (d * ci.x + ci.y) / (d * ci.z + ci.w);
+            view    = vec4(ray * -z, z, 1.0);
+        }
+        mat4 reproject = (flags & 4u) != 0u ? s.u_local_reproj[e] : s.u_reproj[e];
+        mat4 projPrevious = pc.havePrevious != 0u ? h.proj[pc.slot ^ 1u] : s.u_proj[e];
+        vec4 current      = s.u_proj[e] * view;
+        vec4 previous     = projPrevious * (reproject * view);
+        if (all(equal(p, ivec2(0))))
+            h.proj[pc.slot] = s.u_proj[e];
+        vec2 motion    = (previous.xy / previous.w - current.xy / current.w) * 0.5;
+        if (any(isnan(motion)) || any(isinf(motion)))
+            motion = vec2(0.0);
+
+        float distance = -view.z;
+        float depth    = sky ? 0.0 : clamp(pc.near / max(distance, 1e-6), 0.0, 1.0);
+        imageStore(o_depth, p, vec4(depth));
+        imageStore(o_motion, p, vec4(motion, 0.0, 0.0));
+
+        skyHere   = sky ? 1u : 0u;
+        localHere = (flags & 4u) != 0u ? 1u : 0u;
+        if (all(equal(p, pc.size / 2)))
+        {
+            t.tag         = pc.tag;
+            t.proj        = s.u_proj[e];
+            t.reproj      = s.u_reproj[e];
+            t.localReproj = s.u_local_reproj[e];
+            t.clipInfo    = g.u_clip_info[e];
+            t.projCoef    = g.u_proj_coefficients[e];
+            t.viewport    = g.u_viewport_size;
+            t.gbufferSize = g.u_gbuffer_size;
+            t.centre      = vec4(d, float(flags), motion);
+        }
     }
-    else
-    {
-        vec4 ci = g.u_clip_info[e];
-        float z = (d * ci.x + ci.y) / (d * ci.z + ci.w);
-        view    = vec4(ray * -z, z, 1.0);
-    }
-    mat4 reproject = (flags & 4u) != 0u ? s.u_local_reproj[e] : s.u_reproj[e];
-    mat4 projPrevious = pc.havePrevious != 0u ? h.proj[pc.slot ^ 1u] : s.u_proj[e];
-    vec4 current      = s.u_proj[e] * view;
-    vec4 previous     = projPrevious * (reproject * view);
-    if (all(equal(p, ivec2(0))))
-        h.proj[pc.slot] = s.u_proj[e];
-    vec2 motion    = (previous.xy / previous.w - current.xy / current.w) * 0.5;
-    if (any(isnan(motion)) || any(isinf(motion)))
-        motion = vec2(0.0);
 
-    float distance = -view.z;
-    float depth    = sky ? 0.0 : clamp(pc.near / max(distance, 1e-6), 0.0, 1.0);
-    imageStore(o_depth, p, vec4(depth));
-    imageStore(o_motion, p, vec4(motion, 0.0, 0.0));
-
-    if (sky)
-        atomicAdd(t.skyPixels, 1u);
-    if ((flags & 4u) != 0u)
-        atomicAdd(t.localPixels, 1u);
-    if (all(equal(p, pc.size / 2)))
+    // Both barriers are outside the "inside" test: every invocation of a workgroup must reach them.
+    barrier();
+    if (skyHere != 0u)   atomicAdd(skySum, skyHere);
+    if (localHere != 0u) atomicAdd(localSum, localHere);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u)
     {
-        t.tag         = pc.tag;
-        t.proj        = s.u_proj[e];
-        t.reproj      = s.u_reproj[e];
-        t.localReproj = s.u_local_reproj[e];
-        t.clipInfo    = g.u_clip_info[e];
-        t.projCoef    = g.u_proj_coefficients[e];
-        t.viewport    = g.u_viewport_size;
-        t.gbufferSize = g.u_gbuffer_size;
-        t.centre      = vec4(d, float(flags), motion);
+        if (skySum != 0u)   atomicAdd(t.skyPixels, skySum);
+        if (localSum != 0u) atomicAdd(t.localPixels, localSum);
     }
 }

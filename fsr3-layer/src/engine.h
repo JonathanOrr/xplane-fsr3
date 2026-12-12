@@ -92,6 +92,10 @@ public:
     bool onEasu(VkCommandBuffer cmd, uint64_t recording, const EasuBinding& b, const ComputeState& restore, uint64_t& readSeq);
     // Per submitted command buffer, in submission order (vkQueueSubmit/2), with its InputsEvents.
     void onSubmitted(VkQueue queue, uint64_t submitCall, uint64_t recording, const std::vector<InputsEvent>& events);
+    // A dispatch this file refused before the engine could see it: counted so that status.txt can
+    // say that X-Plane did run its FSR upscale and why the mod left it alone, rather than the
+    // misleading "FSR is off, turn it on".
+    void noteLayerRefusal(const std::string& reason);
     void onPresent();
     // X-Plane recorded its MSAA scene SSR: MSAA is on, so there is no depth FSR 3.1 can use. The
     // EASU refusals that follow say "msaa", and status.txt tells the user to turn MSAA off.
