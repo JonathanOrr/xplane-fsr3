@@ -24,6 +24,7 @@ Environment variables (the launcher sets the first two):
 | `XP_FSR3_AB=N` | Alternates replace with X-Plane's FSR 1 every N s. `ab_phase` logs fps and GPU ms per phase. |
 | `XP_FSR3_PROFILE=1` | Logs the layer's CPU cost per hook, and lock waits (`cpu_profile`). |
 | `XP_FSR3_FP16=1` | Enables shaderFloat16/Int16 so FSR 3.1 runs its 16-bit shaders. Off by default: on an RX 9070 XT it saved no GPU time (2.23 vs 2.24 ms at 4233x1666 to 5504x2166). |
+| `XP_FSR3_REACTIVE=0` | Turns off the reactive mask (it is on by default). The layer finds X-Plane's scene color attachment on its own, snapshots it before and after the translucent passes, and AMD's autogen pass diffs the pair: pixels a translucent draw changed (engine heat haze, decals) reject the upscaler's frame history instead of being smeared by it. |
 
 GPU time of the inputs pass, FSR 3.1, and EASU when it runs unchanged is in `fsr_summary`.
 
