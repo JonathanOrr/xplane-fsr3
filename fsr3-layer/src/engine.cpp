@@ -1,7 +1,7 @@
 #include "engine.h"
 
 #include "ffx_host_vk.h"
-#include "layer_shaders.h"  // generated: kInputs2D, kInputsArray, kCopyIn, kCopyOut, kSnapshot
+#include "layer_shaders.h"  // generated: kInputs2D, kInputsArray, kCopyIn, kCopyOut, kSnapshot, kMaskGate
 
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
 #include <FidelityFX/host/ffx_fsr3upscaler.h>
@@ -75,7 +75,7 @@ struct Engine::Impl {
         VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
         VkPipelineLayout      layout    = VK_NULL_HANDLE;
         VkPipeline            pipeline  = VK_NULL_HANDLE;
-    } inputs2D, inputsArray, copyIn, copyOut, snap;
+    } inputs2D, inputsArray, copyIn, copyOut, snap, maskGate;
 
     VkDescriptorPool pools[kFrames]{};
     uint64_t         poolEpoch[kFrames];
@@ -300,6 +300,7 @@ struct Engine::Impl {
         copyIn      = makePass(kCopyIn, sizeof(kCopyIn), {SI, ST, UB, SB}, sizeof(PushCopy));
         copyOut     = makePass(kCopyOut, sizeof(kCopyOut), {SI, ST}, sizeof(PushCopy));
         snap        = makePass(kSnapshot, sizeof(kSnapshot), {SI, ST}, sizeof(PushCopy));
+        maskGate    = makePass(kMaskGate, sizeof(kMaskGate), {SI, ST}, sizeof(PushCopy));
 
         VkDescriptorPoolSize sizes[] = {{SI, 4 * kSetsPerFrame}, {ST, 4 * kSetsPerFrame}, {UB, 4 * kSetsPerFrame}, {SB, 3 * kSetsPerFrame}};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -851,7 +852,9 @@ struct Engine::Impl {
 
         // 1b. Reactive mask: autogen diffs this frame's opaque-only and post-blend scene snapshots;
         //     pixels translucent draws changed (heat haze, volumetric fog, decals) get reactive=1 and
-        //     reject the temporal history there instead of being smeared by it.
+        //     reject the temporal history there instead of being smeared by it. A local-peak gate then
+        //     fades the mask over pixels standing out from their surroundings (lamps, sun glows),
+        //     which flicker if shown single-frame; see shaders/mask_gate.comp.
         bool haveReactive = false;
         if (reactiveMode && snapPreDone && snapPostDone && f.reactive)
         {
@@ -868,6 +871,22 @@ struct Engine::Impl {
             gd.flags           = 8;  // FFX_FSR3UPSCALER_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX
             if (ffxFsr3UpscalerContextGenerateReactiveMask(f.context.get(), &gd) == FFX_OK)
             {
+                if (VkDescriptorSet gs = allocate(maskGate))
+                {
+                    {
+                        Writer w(gs);
+                        w.image(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, f.snapPost.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        w.image(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, f.reactive.view, VK_IMAGE_LAYOUT_GENERAL);
+                        submit(w);
+                    }
+                    barrier(cmd, f.reactive, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, maskGate.pipeline);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, maskGate.layout, 0, 1, &gs, 0, nullptr);
+                    PushCopy pg{static_cast<int32_t>(b.inputExtent.width), static_cast<int32_t>(b.inputExtent.height), 0, 0};
+                    vkCmdPushConstants(cmd, maskGate.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pg), &pg);
+                    vkCmdDispatch(cmd, (b.inputExtent.width + 7) / 8, (b.inputExtent.height + 7) / 8, 1);
+                }
                 barrier(cmd, f.reactive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
                 haveReactive = true;
                 if (++reactiveGenerated <= 3) log("reactive_generated", "\"count\":" + std::to_string(reactiveGenerated));
@@ -1142,7 +1161,7 @@ struct Engine::Impl {
         if (telemetryMemory) vkFreeMemory(device, telemetryMemory, nullptr);
         if (telemetryStaging) vkDestroyBuffer(device, telemetryStaging, nullptr);
         if (telemetryStagingMemory) vkFreeMemory(device, telemetryStagingMemory, nullptr);
-        for (Pass* p : {&inputs2D, &inputsArray, &copyIn, &copyOut, &snap}) destroyPass(*p);
+        for (Pass* p : {&inputs2D, &inputsArray, &copyIn, &copyOut, &snap, &maskGate}) destroyPass(*p);
     }
 };
 

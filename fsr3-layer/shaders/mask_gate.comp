@@ -1,0 +1,38 @@
+#version 450
+// Reactive-mask gate, run after the autogen pass. Point lights - lamps, glows, specular fireflies -
+// are 1-3 render pixels wide, and with reactive=1 the upscaler shows them single-frame, so their
+// sub-pixel jitter flickers. Such a light is a local peak: it stands out from its surroundings no
+// matter the scene's exposure. So gate the mask on the luma ratio between the pixel and the ring
+// two texels around it: the mask fades to 0 between 2x (lit surfaces and heat haze over any
+// background: ratio near 1) and 4x (self-luminous) the ring's average, and those pixels keep their
+// temporal history instead. Relative rule: no absolute luminance threshold, night and daylight.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D post;
+layout(set = 0, binding = 1, r32f) uniform image2D mask;
+
+layout(push_constant) uniform Push { ivec2 size; int layer; uint pad; } pc;
+
+float lum(ivec2 q)
+{
+    q = clamp(q, ivec2(0), pc.size - 1);
+    return dot(max(texelFetch(post, q, 0).rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.size)))
+        return;
+    float ring = 0.0;
+    for (int j = -2; j <= 2; ++j)
+        for (int i = -2; i <= 2; ++i)
+            if (abs(i) == 2 || abs(j) == 2)  // the 16 texels at Chebyshev distance 2
+                ring += lum(p + ivec2(i, j));
+    ring /= 16.0;
+    float l = lum(p);
+    float t = clamp((l - 2.0 * ring) / max(2.0 * ring, 1e-4), 0.0, 1.0);
+    t = t * t * (3.0 - 2.0 * t);
+    imageStore(mask, p, vec4(imageLoad(mask, p).r * (1.0 - t), 0.0, 0.0, 0.0));
+}
