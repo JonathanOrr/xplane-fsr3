@@ -227,3 +227,29 @@ ShaderRole classifyShader(const uint32_t* words, size_t count, const char** reas
     }
     return role(m, reason);
 }
+
+std::string shaderNameFingerprint(const uint32_t* words, size_t count, size_t maxNames)
+{
+    std::string out;
+    if (!words || count < 5 || words[0] != kMagic) return out;
+    size_t got = 0;
+    for (size_t i = 5; i + 1 < count;)
+    {
+        const uint32_t opcode = words[i] & 0xffff;
+        const uint32_t n      = words[i] >> 16;
+        if (n == 0) break;  // malformed: would not advance
+        // OpName: word 0 is the opcode/length, word 1 the target id, then the NUL-terminated name.
+        if (opcode == 5 && n >= 3)
+        {
+            const char* name = reinterpret_cast<const char*>(words + i + 2);
+            if (*name && std::strcmp(name, "main") != 0)
+            {
+                if (got) out += '|';
+                out += name;
+                if (++got >= maxNames || out.size() > 140) { out += "..."; break; }
+            }
+        }
+        i += n;
+    }
+    return out;
+}

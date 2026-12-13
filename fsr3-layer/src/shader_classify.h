@@ -7,6 +7,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 // SsrSceneMsaa: X-Plane's scene SSR with MSAA on. The layer cannot use it (multisampled depth); it is
 // recognised only so the status can tell the user to turn MSAA off.
@@ -18,3 +19,9 @@ const char* roleName(ShaderRole role);
 // names of an EASU or scene SSR shader but fails a check, *reason (if given) says which one; it is
 // left null for modules that are not candidates at all (the vast majority).
 ShaderRole classifyShader(const uint32_t* words, size_t count, const char** reason = nullptr);
+
+// A stable identity for any module - its first OpName strings joined ("main" skipped).
+// X-Plane's SPIR-V has no OpLine, but OpName survives, so these read like the source's function and
+// resource names; the reactive mask uses them to spot X-Plane's immediate-effect shaders.
+// Empty for nameless modules.
+std::string shaderNameFingerprint(const uint32_t* words, size_t count, size_t maxNames = 8);
