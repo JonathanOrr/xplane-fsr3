@@ -45,12 +45,13 @@ compile_shader(inputs_2d inputs.comp -DINPUT_ARRAY=0)
 compile_shader(inputs_array inputs.comp -DINPUT_ARRAY=1)
 compile_shader(copy_in copy_in.comp)
 compile_shader(copy_out copy_out.comp)
+compile_shader(snapshot snapshot.comp)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/layer_shaders.h
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py ${CMAKE_CURRENT_BINARY_DIR}/layer_shaders.h
             kInputs2D=${SPV_DIR}/inputs_2d.spv kInputsArray=${SPV_DIR}/inputs_array.spv
-            kCopyIn=${SPV_DIR}/copy_in.spv kCopyOut=${SPV_DIR}/copy_out.spv
-    DEPENDS tools/embed_spirv.py ${SPV_DIR}/inputs_2d.spv ${SPV_DIR}/inputs_array.spv ${SPV_DIR}/copy_in.spv ${SPV_DIR}/copy_out.spv
+            kCopyIn=${SPV_DIR}/copy_in.spv kCopyOut=${SPV_DIR}/copy_out.spv kSnapshot=${SPV_DIR}/snapshot.spv
+    DEPENDS tools/embed_spirv.py ${SPV_DIR}/inputs_2d.spv ${SPV_DIR}/inputs_array.spv ${SPV_DIR}/copy_in.spv ${SPV_DIR}/copy_out.spv ${SPV_DIR}/snapshot.spv
     VERBATIM)
 
 add_library(VkLayer_xplane_fsr3 SHARED src/layer.cpp src/engine.cpp src/shader_classify.cpp
@@ -110,7 +111,11 @@ if(FSR3_TEST_GPU)  # defined in ../fsr3-linux
 endif()
 # Raster G-buffer shaders for fake_xplane --raster.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv
+                          ${CMAKE_CURRENT_BINARY_DIR}/xp/immediate.frag.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/reactive_push.comp.spv
     COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/gbuffer.vert -o ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv
     COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/gbuffer.frag -o ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv
-    DEPENDS tests/gbuffer.vert tests/gbuffer.frag VERBATIM)
-add_custom_target(test_shaders ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv)
+    COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/immediate.frag -o ${CMAKE_CURRENT_BINARY_DIR}/xp/immediate.frag.spv
+    COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/reactive_push.comp -o ${CMAKE_CURRENT_BINARY_DIR}/xp/reactive_push.comp.spv
+    DEPENDS tests/gbuffer.vert tests/gbuffer.frag tests/immediate.frag tests/reactive_push.comp VERBATIM)
+add_custom_target(test_shaders ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv
+    ${CMAKE_CURRENT_BINARY_DIR}/xp/immediate.frag.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/reactive_push.comp.spv)

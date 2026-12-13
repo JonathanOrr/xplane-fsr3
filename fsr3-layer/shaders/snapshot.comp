@@ -1,0 +1,16 @@
+#version 450
+// Reactive mask snapshot: copies X-Plane's scene color image (read in its existing layout at the
+// compute stage) into a layer image, alpha included. Same shape as copy_out, but keeps A.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D scene;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D snap;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(snap))))
+        return;
+    imageStore(snap, p, texelFetch(scene, p, 0));
+}

@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Results { uint values[]; } results;
+layout(push_constant) uniform Push {
+    uint frame;
+    uint value;
+    layout(offset = 124) uint sentinel;
+} pc;
+
+void main()
+{
+    uint frame = gl_GlobalInvocationID.x;
+    if (frame == gl_NumWorkGroups.x - 1 && frame < results.values.length())
+        results.values[frame] = pc.frame == frame && pc.sentinel == (0x12345678u ^ frame) ? pc.value : 0xffffffffu;
+}

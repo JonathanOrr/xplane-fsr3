@@ -1,7 +1,7 @@
 #include "engine.h"
 
 #include "ffx_host_vk.h"
-#include "layer_shaders.h"  // generated: kInputs2D, kInputsArray, kCopyIn, kCopyOut
+#include "layer_shaders.h"  // generated: kInputs2D, kInputsArray, kCopyIn, kCopyOut, kSnapshot
 
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
 #include <FidelityFX/host/ffx_fsr3upscaler.h>
@@ -17,7 +17,7 @@ namespace xpfsr {
 namespace {
 
 constexpr uint32_t kFrames           = 8;     // ring depth: descriptor pools, telemetry, deferred deletion
-constexpr uint32_t kSetsPerFrame     = 16;
+constexpr uint32_t kSetsPerFrame     = 32;   // sets allocated in one present; a reactive frame takes up to six of them
 constexpr uint32_t kTelemetryStride  = 512;
 constexpr uint32_t kTelemetryLatency = 4;     // frames before a record is read back
 constexpr float    kNear             = 0.05f; // layer depth convention: near / distance (X-Plane units, metres)
@@ -75,10 +75,11 @@ struct Engine::Impl {
         VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
         VkPipelineLayout      layout    = VK_NULL_HANDLE;
         VkPipeline            pipeline  = VK_NULL_HANDLE;
-    } inputs2D, inputsArray, copyIn, copyOut;
+    } inputs2D, inputsArray, copyIn, copyOut, snap;
 
     VkDescriptorPool pools[kFrames]{};
     uint64_t         poolEpoch[kFrames];
+    uint32_t         maxPushConstantsSize = 0;
     VkBuffer         projHistoryBuffer = VK_NULL_HANDLE;  // inputs.comp ProjHistory: u_proj of the last two SSR passes
     VkDeviceMemory   projHistoryMemory = VK_NULL_HANDLE;
     bool             projHistoryValid  = false;
@@ -104,6 +105,8 @@ struct Engine::Impl {
         std::unique_ptr<FfxFsr3UpscalerContext>  context;
         VkExtent2D render{}, display{};
         Image      color, output, dilatedDepth, dilatedMotion, prevNearestDepth;
+        // Reactive mask: the two scene snapshots autogen diffs, and the resulting mask.
+        Image      snapPre, snapPost, reactive;
         bool       reset = true;
     };
     std::unique_ptr<Fsr> fsr;
@@ -153,10 +156,22 @@ struct Engine::Impl {
     std::string     statusReason;                        // newest refusal since the previous status
     uint64_t        msaaPresent = UINT64_MAX;            // presents at the newest MSAA scene SSR
 
+    // Reactive mask. The layer learns which attachment holds X-Plane's scene and when to copy it
+    // (opaque-only and post-translucent snapshots); this side records the copies and feeds the
+    // resulting mask to the upscaler. XP_FSR3_REACTIVE=1 turns it on.
+    bool     reactiveMode = false;
+    VkImage     snapSourceImage = VK_NULL_HANDLE;             // X-Plane's scene image snapshotted so far
+    VkImageView snapSourceView  = VK_NULL_HANDLE;             // our own sampled view of it
+    uint64_t    snapInjected = 0, reactiveGenerated = 0, reactiveErrors = 0;
+    bool        snapPreDone = false, snapPostDone = false;    // snapshots taken since the last present
+
     explicit Impl(DeviceSetup& s) : setup(s), device(s.device)
     {
         std::fill(std::begin(poolEpoch), std::end(poolEpoch), UINT64_MAX);
         for (auto& f : tsFrame) std::fill(std::begin(f), std::end(f), UINT64_MAX);
+        // Opt-in until it has been tried on AMD as well as NVIDIA: it changes the picture for every
+        // user, not only the translucent draws it is meant to help.
+        if (const char* v = std::getenv("XP_FSR3_REACTIVE"); v && !std::strcmp(v, "1")) reactiveMode = true;
     }
 
     bool fsr1Phase() const { return setup.abSeconds > 0 && abPhase == 1; }
@@ -206,6 +221,7 @@ struct Engine::Impl {
         VkPhysicalDeviceProperties props{};
         reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(setup.gipa(setup.instance, "vkGetPhysicalDeviceProperties"))(setup.physical, &props);
         timestampPeriodNs = props.limits.timestampPeriod;
+        maxPushConstantsSize = props.limits.maxPushConstantsSize;
 
         // The FidelityFX backend's direct Vulkan calls (ffx_host_vk.h) go to the next layer too.
         FfxHostVkFunctions host;
@@ -287,6 +303,9 @@ struct Engine::Impl {
         inputsArray = makePass(kInputsArray, sizeof(kInputsArray), {SI, SI, UB, UB, ST, ST, SB, SB}, sizeof(PushInputs));
         copyIn      = makePass(kCopyIn, sizeof(kCopyIn), {SI, ST, UB, SB}, sizeof(PushCopy));
         copyOut     = makePass(kCopyOut, sizeof(kCopyOut), {SI, ST}, sizeof(PushCopy));
+        // llvmpipe can lose existing compute push constants when binding a pipeline with a smaller
+        // range. Reserve the device limit, but never update it in the snapshot.
+        snap        = makePass(kSnapshot, sizeof(kSnapshot), {SI, ST}, maxPushConstantsSize);
 
         VkDescriptorPoolSize sizes[] = {{SI, 4 * kSetsPerFrame}, {ST, 4 * kSetsPerFrame}, {UB, 4 * kSetsPerFrame}, {SB, 3 * kSetsPerFrame}};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -371,6 +390,24 @@ struct Engine::Impl {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(device, &vi, nullptr, &im.view), "vkCreateImageView");
         return im;
+    }
+
+    // Our view of X-Plane's scene image is read by snapshot dispatches that may already be recorded on
+    // another command buffer, so it is destroyed with the same delay as an image.
+    void buryView(VkImageView view)
+    {
+        if (view == VK_NULL_HANDLE) return;
+        graveyard.emplace_back(presents, [this, view] { vkDestroyImageView(device, view, nullptr); });
+    }
+
+    // X-Plane is destroying an image it created. If it is the one being snapshotted, the layer has to stop
+    // pointing at it: a view of a destroyed image would be read by the next snapshot dispatch.
+    void onSceneImageDestroyed(VkImage im)
+    {
+        if (im != snapSourceImage) return;
+        buryView(snapSourceView);
+        snapSourceView  = VK_NULL_HANDLE;
+        snapSourceImage = VK_NULL_HANDLE;
     }
 
     void bury(Image& im)
@@ -576,7 +613,8 @@ struct Engine::Impl {
         {
             // The old context's resources may still be in flight: destroy it a ring later.
             std::shared_ptr<Fsr> old(fsr.release());
-            for (Image* im : {&old->color, &old->output, &old->dilatedDepth, &old->dilatedMotion, &old->prevNearestDepth})
+            for (Image* im : {&old->color, &old->output, &old->dilatedDepth, &old->dilatedMotion, &old->prevNearestDepth, &old->snapPre,
+                              &old->snapPost, &old->reactive})
                 bury(*im);
             graveyard.emplace_back(presents, [old]() { ffxFsr3UpscalerContextDestroy(old->context.get()); });
         }
@@ -607,12 +645,115 @@ struct Engine::Impl {
         f->dilatedDepth     = makeImage(VK_FORMAT_R32_SFLOAT, render, rw);
         f->dilatedMotion    = makeImage(VK_FORMAT_R16G16_SFLOAT, render, rw);
         f->prevNearestDepth = makeImage(VK_FORMAT_R32_UINT, render, rw);
+        if (reactiveMode)
+        {
+            f->snapPre  = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, render, rw);
+            f->snapPost = makeImage(VK_FORMAT_R16G16B16A16_SFLOAT, render, rw);
+            // R32_SFLOAT: the autogen pass writes rw_output_autoreactive declared `r32f` in GLSL;
+            // FSR's r_reactive_mask sampler reads the same image as a float texture.
+            f->reactive = makeImage(VK_FORMAT_R32_SFLOAT, render, rw);
+        }
+        buryView(snapSourceView);  // the view into X-Plane's scene image belonged to the old size
+        snapSourceView  = VK_NULL_HANDLE;
+        snapSourceImage = VK_NULL_HANDLE;
+        snapPreDone = snapPostDone = false;
         fsr                 = std::move(f);
         phaseCount          = ffxFsr3UpscalerGetJitterPhaseCount(static_cast<int32_t>(render.width), static_cast<int32_t>(display.width));
         log("fsr_context", "\"render\":[" + std::to_string(render.width) + "," + std::to_string(render.height) + "],\"display\":[" +
                                std::to_string(display.width) + "," + std::to_string(display.height) + "],\"scratch_bytes\":" +
                                std::to_string(scratchSize) + ",\"fp16_shaders\":" + (caps.fp16Supported ? "true" : "false"));
     }
+
+    // Record a snapshot of X-Plane's scene color image into a layer image, right after the scene
+    // pass that wrote it ended (the layer calls this outside any render pass). X-Plane's image is
+    // read as a texture in the layout its pass declared; the pair (opaque-only, post-blend) feeds
+    // the upscaler's autogen reactive mask, which marks the pixels translucent draws changed.
+    void onReactiveSnapshot(VkCommandBuffer cmd, const ReactiveSnapshot& s, const ComputeState& previous)
+    {
+        if (!reactiveActive()) return;
+        if (s.extent.width != fsr->render.width || s.extent.height != fsr->render.height ||
+            s.format != VK_FORMAT_R16G16B16A16_SFLOAT) return;
+        Image& dst = s.opaque ? fsr->snapPre : fsr->snapPost;
+
+        // One sampled view of X-Plane's scene image, recreated if the renderer swapped images. The old
+        // view is buried, not destroyed here: a dispatch reading it may already be recorded.
+        if (snapSourceImage != s.image)
+        {
+            buryView(snapSourceView);
+            snapSourceView = VK_NULL_HANDLE;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image            = s.image;
+            vi.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format           = s.format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device, &vi, nullptr, &snapSourceView) != VK_SUCCESS)
+            {
+                snapSourceImage = VK_NULL_HANDLE;
+                if (++reactiveErrors <= 3) log("reactive_view_failed", "\"image\":" + std::to_string((uint64_t)(uintptr_t)s.image));
+                return;
+            }
+            snapSourceImage = s.image;
+        }
+
+        // Everything that can fail happens before the scene image's layout is touched: if this snapshot
+        // is skipped, X-Plane's image has to be left exactly as the render pass left it.
+        VkDescriptorSet set = allocate(snap);
+        if (!set)
+        {
+            if (++reactiveErrors <= 3) log("reactive_skipped", "\"reason\":\"descriptor_pool_exhausted\"");
+            return;
+        }
+        {
+            Writer w(set);
+            w.image(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, snapSourceView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            w.image(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, dst.view, VK_IMAGE_LAYOUT_GENERAL);
+            submit(w);
+        }
+
+        // The pass left the scene image in the layout it declared; take it to sampled-read and back
+        // so the renderer's own layout bookkeeping is untouched.
+        {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            // The pass that just ended wrote the attachment and, with a load or a store, read it too.
+            b.srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+            b.dstAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout           = s.layout;
+            b.newLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image               = s.image;
+            b.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &b);
+        }
+        barrier(cmd, dst, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, snap.pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, snap.layout, 0, 1, &set, 0, nullptr);
+        vkCmdDispatch(cmd, (s.extent.width + 7) / 8, (s.extent.height + 7) / 8, 1);
+        barrier(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+        {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            // The pass that follows loads the attachment: that is a read before its first write.
+            b.srcAccessMask       = VK_ACCESS_SHADER_READ_BIT;
+            b.dstAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+            b.oldLayout           = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b.newLayout           = s.layout;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image               = s.image;
+            b.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &b);
+        }
+        // The snapshot changes compute bindings but does not touch the application's push constants.
+        restore(cmd, previous);
+
+        if (s.opaque) snapPreDone = true; else snapPostDone = true;
+        if (++snapInjected <= 3)
+            log("reactive_snapshot", "\"opaque\":" + std::string(s.opaque ? "true" : "false") + ",\"image\":" +
+                                         std::to_string((uint64_t)(uintptr_t)s.image));
+    }
+
 
     // Why X-Plane's FSR 1 ran instead, in words a user can act on.
     static std::string plainReason(const std::string& r)
@@ -749,6 +890,33 @@ struct Engine::Impl {
         barrier(cmd, f.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         copyTelemetry(cmd, frameSlot());  // copy_in filled in the EASU constants of this frame's record
 
+        // 1b. Reactive mask: autogen diffs this frame's opaque-only and post-blend scene snapshots;
+        //     pixels translucent draws changed (heat haze, volumetric fog, decals) get reactive=1 and
+        //     reject the temporal history there instead of being smeared by it.
+        bool haveReactive = false;
+        if (reactiveMode && snapPreDone && snapPostDone && f.reactive)
+        {
+            barrier(cmd, f.reactive, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            FfxFsr3UpscalerGenerateReactiveDescription gd{};
+            gd.commandList     = ffxGetCommandListVK(cmd);
+            gd.colorOpaqueOnly = resource(f.snapPre, L"xp_snap_pre", FFX_RESOURCE_STATE_COMPUTE_READ, FFX_RESOURCE_USAGE_READ_ONLY);
+            gd.colorPreUpscale = resource(f.snapPost, L"xp_snap_post", FFX_RESOURCE_STATE_COMPUTE_READ, FFX_RESOURCE_USAGE_READ_ONLY);
+            gd.outReactive     = resource(f.reactive, L"xp_reactive", FFX_RESOURCE_STATE_UNORDERED_ACCESS, FFX_RESOURCE_USAGE_UAV);
+            gd.renderSize      = {b.inputExtent.width, b.inputExtent.height};
+            gd.scale           = 1.0f;                                    // AMD's own sample values
+            gd.cutoffThreshold = 0.0f;
+            gd.binaryValue     = 0.0f;
+            gd.flags           = 8;  // FFX_FSR3UPSCALER_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX
+            if (ffxFsr3UpscalerContextGenerateReactiveMask(f.context.get(), &gd) == FFX_OK)
+            {
+                barrier(cmd, f.reactive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                haveReactive = true;
+                if (++reactiveGenerated <= 3) log("reactive_generated", "\"count\":" + std::to_string(reactiveGenerated));
+            }
+            else if (++reactiveErrors <= 3)
+                log("reactive_skipped", "\"reason\":\"autogen_dispatch\"");
+        }
+
         // 2. FSR 3.1. Its own resources start UNDEFINED; the backend returns each to the declared state.
         for (Image* im : {&f.output, &f.dilatedDepth, &f.dilatedMotion, &f.prevNearestDepth})
             if (im->layout != VK_IMAGE_LAYOUT_GENERAL)
@@ -767,6 +935,8 @@ struct Engine::Impl {
         dd.dilatedDepth                 = resource(f.dilatedDepth, L"xp_dilated_depth", FFX_RESOURCE_STATE_UNORDERED_ACCESS, FFX_RESOURCE_USAGE_UAV);
         dd.dilatedMotionVectors         = resource(f.dilatedMotion, L"xp_dilated_motion", FFX_RESOURCE_STATE_UNORDERED_ACCESS, FFX_RESOURCE_USAGE_UAV);
         dd.reconstructedPrevNearestDepth = resource(f.prevNearestDepth, L"xp_prev_depth", FFX_RESOURCE_STATE_UNORDERED_ACCESS, FFX_RESOURCE_USAGE_UAV);
+        if (haveReactive)
+            dd.reactive = resource(f.reactive, L"xp_reactive", FFX_RESOURCE_STATE_COMPUTE_READ, FFX_RESOURCE_USAGE_READ_ONLY);
         // The viewport offset this frame's main-scene passes were recorded with (layer.cpp), if any.
         float jx = 0.0f, jy = 0.0f;
         const bool jittered = jitterAppliedFrame == presents && currentJitter(jx, jy);
@@ -856,13 +1026,27 @@ struct Engine::Impl {
         }
     }
 
+    // Unused jitter is visible: the image shakes by up to half a render pixel. FSR 3.1 removes it, so the
+    // scene is jittered only while FSR 3.1 is replacing EASU, X-Plane's phase cycle is running, and X-Plane
+    // is still driving the FSR pass each frame. The first frame after X-Plane's FSR is switched (back) on is
+    // not jittered; FSR 3.1 then gets offset 0 for it.
+    bool jitterActive() const
+    {
+        if (setup.mode != Mode::Replace || phaseCount <= 0 || fsr1Phase()) return false;
+        if (replacedPresent == UINT64_MAX || presents - replacedPresent > 2) return false;
+        return true;
+    }
+
+    // A reactive snapshot only pays for itself on a frame whose history will be consumed: on an unjittered
+    // frame FSR 3.1 resets, and X-Plane may have switched its own FSR off entirely.
+    bool reactiveActive() const { return reactiveMode && fsr && fsr->snapPre && jitterActive(); }
+
     bool currentJitter(float& x, float& y)
     {
         // Unused jitter is visible: the image shakes by up to half a render pixel. FSR 3.1 removes it,
         // so the scene is jittered only while FSR 3.1 is replacing EASU. The first frame after X-Plane's
         // FSR is switched (back) on is not jittered; FSR 3.1 then gets offset 0 for it.
-        if (setup.mode != Mode::Replace || phaseCount <= 0 || fsr1Phase()) return false;
-        if (replacedPresent == UINT64_MAX || presents - replacedPresent > 2) return false;
+        if (!jitterActive()) return false;
         return ffxFsr3UpscalerGetJitterOffset(&x, &y, static_cast<int32_t>(presents % uint64_t(phaseCount)), phaseCount) == FFX_OK;
     }
 
@@ -919,6 +1103,9 @@ struct Engine::Impl {
         abTick(now);
         lastPresentTime = now;
         ++presents;
+        // A frame's reactive snapshots pair with that frame's EASU; leftovers from a stalled or
+        // refused frame must not be reused.
+        snapPreDone = snapPostDone = false;
         if (presents > kTelemetryLatency) readTimestamps(presents - kTelemetryLatency);
         // Telemetry recorded kTelemetryLatency frames ago: long finished on the GPU.
         if (presents > kTelemetryLatency)
@@ -986,16 +1173,23 @@ struct Engine::Impl {
 
     void destroyAll()
     {
+        if (reactiveMode)
+            log("reactive_summary", "\"presents\":" + std::to_string(presents) +
+                                        ",\"generated\":" + std::to_string(reactiveGenerated));
         // vkDestroyDevice follows: the application has made the device idle.
         for (auto& g : graveyard) g.second();
         graveyard.clear();
         if (fsr)
         {
             ffxFsr3UpscalerContextDestroy(fsr->context.get());
-            for (Image* im : {&fsr->color, &fsr->output, &fsr->dilatedDepth, &fsr->dilatedMotion, &fsr->prevNearestDepth})
+            for (Image* im : {&fsr->color, &fsr->output, &fsr->dilatedDepth, &fsr->dilatedMotion, &fsr->prevNearestDepth, &fsr->snapPre,
+                              &fsr->snapPost, &fsr->reactive})
                 destroyImageNow(*im);
             fsr.reset();
         }
+        if (snapSourceView) vkDestroyImageView(device, snapSourceView, nullptr);
+        snapSourceView = VK_NULL_HANDLE;
+        snapSourceImage = VK_NULL_HANDLE;
         destroyImageNow(depth);
         destroyImageNow(motion);
         for (auto& p : pools) if (p) vkDestroyDescriptorPool(device, p, nullptr);
@@ -1006,7 +1200,7 @@ struct Engine::Impl {
         if (telemetryMemory) vkFreeMemory(device, telemetryMemory, nullptr);
         if (telemetryStaging) vkDestroyBuffer(device, telemetryStaging, nullptr);
         if (telemetryStagingMemory) vkFreeMemory(device, telemetryStagingMemory, nullptr);
-        for (Pass* p : {&inputs2D, &inputsArray, &copyIn, &copyOut}) destroyPass(*p);
+        for (Pass* p : {&inputs2D, &inputsArray, &copyIn, &copyOut, &snap}) destroyPass(*p);
     }
 };
 
@@ -1070,6 +1264,38 @@ void Engine::onMsaaScene()
     std::lock_guard<std::mutex> l(lock_);
     if (impl_->msaaPresent == UINT64_MAX) impl_->log("msaa_scene", "\"presents\":" + std::to_string(impl_->presents));
     impl_->msaaPresent = impl_->presents;
+}
+
+bool Engine::reactiveEnabled() const
+{
+    return impl_->reactiveMode;
+}
+
+bool Engine::reactiveActive() const
+{
+    std::lock_guard<std::mutex> l(lock_);
+    return impl_->reactiveActive();
+}
+
+void Engine::onSceneImageDestroyed(VkImage image)
+{
+    std::lock_guard<std::mutex> l(lock_);
+    impl_->onSceneImageDestroyed(image);
+}
+
+bool Engine::reactiveRenderExtent(uint32_t& w, uint32_t& h) const
+{
+    std::lock_guard<std::mutex> l(lock_);
+    if (!impl_->reactiveMode || !impl_->fsr) return false;
+    w = impl_->fsr->render.width;
+    h = impl_->fsr->render.height;
+    return w != 0 && h != 0;
+}
+
+void Engine::onReactiveSnapshot(VkCommandBuffer cmd, const ReactiveSnapshot& s, const ComputeState& previous)
+{
+    std::lock_guard<std::mutex> l(lock_);
+    impl_->onReactiveSnapshot(cmd, s, previous);
 }
 
 void Engine::onPresent()

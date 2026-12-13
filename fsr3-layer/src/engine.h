@@ -4,6 +4,8 @@
 //   onEasu - in place of X-Plane's FSR 1 EASU dispatch: copy the input in, run FSR 3.1, write the
 //            result to EASU's output. Returns false (the caller then records EASU unchanged)
 //            whenever a precondition fails; the reason is logged.
+//   onReactiveSnapshot - at pass ends the layer picked in X-Plane's frame: copy the scene color
+//            image into the pair of images the upscaler's autogen reactive-mask pass diffs.
 // The inputs onSsr writes are numbered (a sequence). X-Plane records SSR and EASU in different
 // command buffers, so FSR reads the newest inputs no earlier EASU consumed, and onSubmitted checks,
 // in submission order, that the buffer that wrote them reached the queue first and nothing newer
@@ -78,6 +80,17 @@ struct InputsEvent {
     uint64_t seq;
 };
 
+// One reactive-mask snapshot of X-Plane's scene color image: recorded by the layer just after the
+// scene pass that wrote it ended (XP_FSR3_REACTIVE). The layer learns which image is the scene and
+// when to snapshot it; the engine records the copy and owns the snapshot and mask images.
+struct ReactiveSnapshot {
+    VkImage       image  = VK_NULL_HANDLE;  // X-Plane's scene color image
+    VkFormat      format = VK_FORMAT_UNDEFINED;
+    VkExtent2D    extent{};
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;  // layout X-Plane's pass left it in
+    bool          opaque = false;  // this pass left the image opaque-only (no blended draws after it yet)
+};
+
 class Engine {
 public:
     explicit Engine(const DeviceSetup& setup);
@@ -101,6 +114,21 @@ public:
     // EASU refusals that follow say "msaa", and status.txt tells the user to turn MSAA off.
     void onMsaaScene();
 
+    // Reactive mask (XP_FSR3_REACTIVE, off unless XP_FSR3_REACTIVE=1): copy X-Plane's scene color
+    // image, recorded into the command buffer just after the scene pass that wrote it ended (outside
+    // the pass). previous is the compute binding state X-Plane had recorded on this command buffer
+    // before the pass ended: the snapshot is appended after it, so the state is put back afterwards.
+    void onReactiveSnapshot(VkCommandBuffer cmd, const ReactiveSnapshot& s, const ComputeState& previous);
+    bool reactiveEnabled() const;
+    // True when a snapshot taken now would be consumed: enabled, the frame is one the jitter is applied
+    // to, and the snapshot buffers exist.
+    bool reactiveActive() const;
+    // X-Plane destroyed one of its own images. Called so the engine can stop snapshotting a source that
+    // no longer exists.
+    void onSceneImageDestroyed(VkImage image);
+    // The render resolution FSR runs at (false when the engine has no FSR context or reactive is off).
+    bool reactiveRenderExtent(uint32_t& w, uint32_t& h) const;
+
     // Sub-pixel camera jitter, in render pixels, for main-scene passes recorded now. True only while
     // FSR 3.1 is replacing EASU (it did within the last 2 frames), so nothing jitters with X-Plane's
     // FSR switched off, in its FSR 1 phase of an A/B, or while every EASU is refused (MSAA on); always
@@ -115,7 +143,7 @@ private:
     struct Impl;
     DeviceSetup           setup_;
     std::unique_ptr<Impl> impl_;
-    std::mutex            lock_;
+    mutable std::mutex      lock_;
 };
 
 }  // namespace xpfsr

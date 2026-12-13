@@ -8,6 +8,7 @@ Cases (each with the Khronos validation layer when it is unpacked in third_party
   observe   XP_FSR3=observe: the layer runs everything into its own images only.
   r_*       the same with --raster: the G-buffer is drawn as geometry (pos/vel = the depth and stencil
             views of the depth buffer, as in X-Plane), so the layer finds the main pass and jitters it.
+  r_reactive replace with --raster --reactive-scene and XP_FSR3_REACTIVE=1: exercises reactive snapshots.
   split     replace, with SSR and EASU in two command buffers (as X-Plane records them); r_split with --raster.
   r_zoom_*  --raster with --zoom 0.01 (scroll-wheel zoom: the projection changes every frame while
             u_reproj stays rigid). Before the layer used the previous frame's u_proj, FSR scored
@@ -116,6 +117,8 @@ with tempfile.TemporaryDirectory() as tmp:
                             ('no_flags', dict(layer, XP_FSR3='replace'), ['--no-usage-flags']),
                             ('simul_use', dict(layer, XP_FSR3='replace'), ['--simultaneous-use']),
                             ('simul_double', dict(layer, XP_FSR3='replace'), ['--double-submit', '24'])]
+                           + [('r_reactive', dict(layer, XP_FSR3='replace', XP_FSR3_REACTIVE='1'),
+                               raster + ['--reactive-scene'])]
                            + ([('split_rev', dict(layer, XP_FSR3='replace'), ['--split-reversed'])] if lavapipe else [])):
         out = tmp / case
         out.mkdir()
@@ -199,6 +202,30 @@ with tempfile.TemporaryDirectory() as tmp:
         failures.append(f'raster: main_depth via {vias}, expected exactly one via gbuffer_is_depth')
     if not any(e['event'] == 'main_pass_census' for e in rr['log']):
         failures.append('raster: no main_pass_census event')
+    if any(e['event'] in ('reactive_snapshot', 'reactive_generated') for e in rr['log']):
+        failures.append('r_replace: reactive path ran without XP_FSR3_REACTIVE=1')
+    if 'r_reactive' in cases:
+        reactive = cases['r_reactive']
+        snapshots = [e for e in reactive['log'] if e['event'] == 'reactive_snapshot']
+        if not snapshots or {e.get('opaque') for e in snapshots} != {True, False}:
+            failures.append(f'r_reactive: snapshots {snapshots[:4]}, expected opaque and blended snapshots')
+        reactive_errors = [e for e in reactive['log'] if e['event'] in
+                           ('reactive_no_compute_state', 'reactive_view_failed', 'reactive_skipped')]
+        if reactive_errors:
+            failures.append(f'r_reactive: reactive path errors {reactive_errors[:4]}')
+        generated = [e for e in reactive['log'] if e['event'] == 'reactive_generated']
+        if not generated or not any(e.get('count', 0) > 0 for e in generated):
+            failures.append('r_reactive: no reactive_generated counter; mask was not applied to the upscaler')
+        summary = [e for e in reactive['log'] if e['event'] == 'reactive_summary']
+        if len(summary) != 1 or summary[0].get('generated', 0) < int(frames) - 5:
+            failures.append(f'r_reactive: mask was not generated throughout the run: {summary}')
+        if reactive['reactive_push_mismatches']:
+            failures.append(f"r_reactive: compute push constants changed in {reactive['reactive_push_mismatches']} frames")
+        # The mask changes which pixels reject frame history, so the picture moves a little; it must
+        # not fall apart. (The side image the mask is learned from is not what is shown here.)
+        for k in ('psnr_wall', 'psnr_panel'):
+            if abs(reactive[k] - rr[k]) > 2.0:
+                failures.append(f"r_reactive: {k} {reactive[k]:.2f} dB vs r_replace {rr[k]:.2f} dB (tolerance 2 dB)")
     if cases['r_observe']['image'] != rb['image']:
         failures.append('raster observe: output differs from baseline (observe must not jitter)')
     # Separate command buffers: every EASU replaced, every read submitted after its SSR, same quality.

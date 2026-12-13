@@ -73,6 +73,10 @@ std::recursive_mutex guard;
     X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) \
     X(vkCmdDispatch) \
+    X(vkCmdDraw) \
+    X(vkCmdDrawIndexed) \
+    X(vkCmdDrawIndirect) \
+    X(vkCmdDrawIndexedIndirect) \
     X(vkQueueSubmit) \
     X(vkQueueSubmit2) \
     X(vkQueueSubmit2KHR) \
@@ -270,6 +274,13 @@ struct Instance {
 struct Image { VkExtent3D extent; uint32_t layers; VkImageUsageFlags usage; VkFormat format; };
 struct View { VkImage image; VkImageViewType type; VkImageSubresourceRange range; };
 struct Pipeline { ShaderRole role = ShaderRole::None; VkPipelineLayout layout{}; };
+// Reactive (XP_FSR3_REACTIVE): what a graphics pipeline blends and which modules it runs, so a
+// pass's blended draws and fragment shaders can be inspected. Not populated when reactive is off.
+struct Gfx { bool blend = false; VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE; };
+// Reactive snapshots: a pass's color attachment at FSR render resolution, as beginPass saw it.
+// endPass decides whether it is the scene image and when to copy it.
+struct ReactiveAttachment { VkImage image = VK_NULL_HANDLE; VkFormat format = VK_FORMAT_UNDEFINED; uint32_t w = 0, h = 0;
+                            VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED; };
 struct Slot { VkDescriptorType type; VkDescriptorImageInfo image{}; VkDescriptorBufferInfo buffer{}; };
 using Slots = std::map<std::pair<uint32_t, uint32_t>, Slot>;
 // track: the layout has a storage image, as X-Plane's SSR (i_output) and EASU (i_output_texture)
@@ -321,8 +332,13 @@ struct Command {
     bool                     viewportKnown = false, viewportWithCount = false;
     std::string              census;     // main_pass_census fields for the pass being recorded
     uint32_t                 passBinds = 0;
+    // Reactive: the pass's draw stats and FSR-resolution color attachments (see noteDraw, endPass).
+    uint32_t                 passBlended = 0;
+    std::vector<uint64_t>    passMods;   // fragment modules drawn in the pass, deduped
+    VkPipeline               gfx = VK_NULL_HANDLE;  // last bound graphics pipeline
+    std::vector<ReactiveAttachment> reactiveAttachments;
 };
-struct RenderPassInfo { std::vector<uint32_t> colors; std::vector<uint32_t> depths; };
+struct RenderPassInfo { std::vector<uint32_t> colors; std::vector<uint32_t> depths; std::map<uint32_t, VkImageLayout> colorLayouts; };
 
 // A hash table in 64 independently locked shards, so that X-Plane's worker threads rarely meet in
 // it. A shard lock is a leaf: nothing else is locked while one is held.
@@ -447,6 +463,23 @@ struct Device {
     Sharded<std::vector<VkImageView>> framebuffers;  // empty: imageless
     Sharded<bool>            staticViewport;    // graphics pipelines with the viewport baked in
     Sharded<bool>            gbufferImages, mainDepthImages;
+    // Reactive (XP_FSR3_REACTIVE=1 opts in):
+    // module fingerprints and pipeline blend states for the pass inspection in endPass.
+    Sharded<std::string>     gfxModules;        // every shader module -> its OpName fingerprint
+    Sharded<Gfx>             gfxPipelines;      // graphics pipelines
+    // engine->reactiveEnabled(), mirrored for the hot paths.
+    std::atomic<bool>        reactiveOn{false};
+    std::atomic<uint64_t>    reactiveEasuInput{0};    // EASU's own input image: never the scene image
+    // Scene learning, under guard: the scene image is the FSR-resolution color attachment that the
+    // frame rendered most often; the first scene pass drawing u_immediate_data (heat haze, decals)
+    // marks the snapshot point (pre-snapshot at its end minus one pass).
+    uint64_t                 reactiveScene = 0;
+    std::map<uint64_t, int>  reactiveCounts;
+    int                      reactivePassIdx = 0;     // passes seen in this frame
+    int                      reactiveHazIdx = -1;     // first scene pass with immediate effects
+    bool                     reactiveOpaqueDone = false;  // opaque-only snapshot taken this frame
+    uint64_t                 reactiveLearned = 0;      // reactive_scene events already written
+    uint64_t                 reactiveNoState = 0;      // snapshots skipped because X-Plane's compute bindings are unknown
     int                      censusBudget = 0;  // under guard: main passes still to describe (main_pass_census)
     std::atomic<uint64_t>    staticViewportBinds{0}, jitteredPasses{0}, nextRecording{0}, submitCalls{0};
     std::atomic<uint64_t>    simultaneousUseBinds{0};  // begins that asked for SIMULTANEOUS_USE (the layer steps aside)
@@ -689,6 +722,32 @@ bool decodeOffsets(Device& d, const BoundSet& b, uint32_t number, std::vector<ui
     return true;
 }
 
+// The compute bindings X-Plane had recorded on this command buffer: the pipeline it bound and the sets
+// it bound for it, with the dynamic offsets of the call that bound them. The layer appends its own passes
+// to that recording, so this is what has to be put back afterwards (see Engine::restore). Returns false
+// when the state cannot be worked out; a null pipeline in `state` means there is nothing to put back.
+bool computeBindings(Device& d, Command& c, xpfsr::ComputeState& state)
+{
+    if (!c.known) return false;
+    if (!c.pipeline) return true;
+    Pipeline p;
+    if (!d.pipelines.get(id(c.pipeline), p) || !p.layout) return false;
+    state.pipeline = c.pipeline;
+    state.layout   = p.layout;
+    for (uint32_t n = 0; n < kMaxBoundSets; ++n)
+    {
+        const BoundSet& b = c.bound[n];
+        if (!b.set) continue;
+        // Only bindings made with the pipeline's own layout can be replayed against it.
+        if (b.layout != p.layout) return false;
+        std::vector<uint32_t> raw;
+        LayoutPtr             layout;
+        if (!decodeOffsets(d, b, n, raw, layout)) return false;
+        state.sets.push_back({n, b.set, std::move(raw)});
+    }
+    return true;
+}
+
 std::string boundIssue(Device& d, VkCommandBuffer cmd, ShaderRole want, Bound& out)
 {
     Command* c = findCommand(d, cmd);
@@ -866,6 +925,29 @@ bool onEasuDispatch(Device& d, VkCommandBuffer cmd, uint32_t z)  // under guard
     uint64_t   readSeq  = 0;
     const bool replaced = d.engine->onEasu(cmd, b.command->recording, e, b.state, readSeq);
     if (readSeq) b.command->inputs.push_back({false, readSeq});
+    // Reactive: the EASU input image is known; exclude it from scene election. Elect the scene HDR
+    // image as the RGBA16F render-size attachment rendered by the most passes this frame (stable
+    // for X-Plane: the scene image is written by 5 passes, the tonemap output by 1).
+    if (replaced && d.reactiveOn.load(std::memory_order_relaxed))
+    {
+        View iv2;
+        if (d.views.get(id(e.input), iv2)) d.reactiveEasuInput.store(id(iv2.image), std::memory_order_relaxed);
+        uint64_t best = 0;
+        int      bestN = 1;
+        for (const auto& kv : d.reactiveCounts)
+            if (kv.second > bestN) { bestN = int(kv.second); best = kv.first; }
+        if (best && best != d.reactiveScene)
+        {
+            d.reactiveScene = best;
+            d.reactiveHazIdx = -1;
+            if (d.reactiveLearned++ < 5)
+                event("reactive_scene", "\"image\":" + std::to_string(best) + ",\"passes\":" + std::to_string(bestN));
+        }
+        // A haz pass index learned from a frame with more passes than this one is stale. The pass state
+        // itself is cleared at present, not here: X-Plane can run frames without a replaced EASU, and
+        // those frames would then never be counted.
+        if (d.reactiveHazIdx >= int(d.reactivePassIdx)) d.reactiveHazIdx = -1;
+    }
     return replaced;
 }
 }  // namespace
@@ -1038,6 +1120,7 @@ EXPORT VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physical, const VkDev
         {
             d->engine = std::make_unique<xpfsr::Engine>(setup);
             d->engineOn = true;
+            d->reactiveOn.store(d->engine->reactiveEnabled(), std::memory_order_relaxed);
             writeStatus(std::string("LOADED on ") + props.deviceName + ", waiting for X-Plane's FSR upscale.\n"
                         "If this does not change within a minute of a flight loading, set Settings > Graphics >\n"
                         "Rendering Resolution (FSR Supersampling) to anything but Off.\n");
@@ -1096,6 +1179,8 @@ EXPORT void VKAPI_CALL vkDestroyImage(VkDevice h, VkImage im, const VkAllocation
         // A later image may reuse the handle (first live run: a stale entry matched an unrelated pass).
         d->gbufferImages.erase(id(im));
         d->mainDepthImages.erase(id(im));
+        if (d->engineOn.load(std::memory_order_relaxed) && d->engine)
+            d->engine->onSceneImageDestroyed(im);  // stop snapshotting a scene image that is going away
     }
     NEXT(d, vkDestroyImage)(h, im, a);
 }
@@ -1137,6 +1222,8 @@ EXPORT VkResult VKAPI_CALL vkCreateShaderModule(VkDevice h, const VkShaderModule
         const char*      reason = nullptr;
         const ShaderRole role   = classifyShader(ci->pCode, ci->codeSize / 4, &reason);
         if (role != ShaderRole::None) d->shaders.put(id(*out), role);
+        if (d->reactiveOn.load(std::memory_order_relaxed))
+            d->gfxModules.put(id(*out), shaderNameFingerprint(ci->pCode, ci->codeSize / 4));
         if (reason) noteUnsupportedShader(reason);
         if (role != ShaderRole::None || reason)
             event("shader", std::string("\"role\":\"") + roleName(role) + "\",\"bytes\":" + std::to_string(ci->codeSize) +
@@ -1148,6 +1235,7 @@ EXPORT void VKAPI_CALL vkDestroyShaderModule(VkDevice h, VkShaderModule s, const
 {
     HOOK_SCOPE(vkDestroyShaderModule); auto d = device(h);
     d->shaders.erase(id(s));
+    d->gfxModules.erase(id(s));
     NEXT(d, vkDestroyShaderModule)(h, s, a);
 }
 EXPORT VkResult VKAPI_CALL vkCreateComputePipelines(VkDevice h, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo* ci,
@@ -1171,6 +1259,7 @@ EXPORT void VKAPI_CALL vkDestroyPipeline(VkDevice h, VkPipeline p, const VkAlloc
     HOOK_SCOPE(vkDestroyPipeline); auto d = device(h);
     d->pipelines.erase(id(p));
     d->staticViewport.erase(id(p));
+    d->gfxPipelines.erase(id(p));
     NEXT(d, vkDestroyPipeline)(h, p, a);
 }
 EXPORT VkResult VKAPI_CALL vkCreatePipelineLayout(VkDevice h, const VkPipelineLayoutCreateInfo* ci, const VkAllocationCallbacks* a, VkPipelineLayout* out)
@@ -1410,6 +1499,7 @@ EXPORT void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoin
     else if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && d->engineOn.load(std::memory_order_relaxed))
     {
         Command& c = command(*d, cmd);
+        c.gfx = pipeline;
         if (!c.mainPass) return;
         const bool isStatic = d->staticViewport.contains(id(pipeline));
         ++(isStatic ? d->mainStaticBinds : d->mainDynamicBinds);
@@ -1652,6 +1742,11 @@ EXPORT VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR* 
         try { d->engine->onPresent(); }
         catch (const std::exception& e) { disableEngine(*d, std::string("present: ") + e.what()); }
     }
+    // One frame's pass state ends here. Clearing it only on a replaced EASU would leave frames X-Plane
+    // renders without one (its own FSR switched off, or the layer refused) counted into the next frame.
+    d->reactiveCounts.clear();
+    d->reactivePassIdx = 0;
+    d->reactiveOpaqueDone = false;
     return r;
 }
 
@@ -1672,11 +1767,43 @@ static void setViewports(Device& d, VkCommandBuffer cb, Command& c, bool jitter)
         NEXT(&d, vkCmdSetViewport)(cb, c.firstViewport, uint32_t(v.size()), v.data());
 }
 
-static void beginPass(Device& d, VkCommandBuffer cb, const std::vector<VkImageView>& colors, VkImageView depth)
+static void beginPass(Device& d, VkCommandBuffer cb, const std::vector<VkImageView>& colors, VkImageView depth,
+                      const std::vector<VkImageLayout>* colorLayouts = nullptr)
 {
     Command& c = command(d, cb);
     c.jittered = false;
     c.mainPass = false;
+    // Reactive snapshots: remember this pass's color attachments that have the FSR render size, the
+    // format and layout that can hold the scene. endPass decides whether they are the scene image.
+    c.reactiveAttachments.clear();
+    c.passBlended = 0;
+    c.passMods.clear();
+    if (d.reactiveOn.load(std::memory_order_relaxed) && colorLayouts)
+    {
+        uint32_t rw = 0, rh = 0;
+        xpfsr::Engine* eng = nullptr;
+        {
+            GuardLock l;
+            eng = d.engine.get();
+        }
+        if (eng && eng->reactiveActive() && eng->reactiveRenderExtent(rw, rh))
+        {
+            const uint64_t skip = d.reactiveEasuInput.load(std::memory_order_relaxed);
+            for (size_t k = 0; k < colors.size() && k < colorLayouts->size(); ++k)
+            {
+                if (!colors[k]) continue;
+                View cv;
+                Image info;
+                if (!d.views.get(id(colors[k]), cv) || !d.images.get(id(cv.image), info)) continue;
+                if (info.format != VK_FORMAT_R16G16B16A16_SFLOAT || info.layers != 1 || id(cv.image) == skip) continue;
+                if (info.extent.width != rw || info.extent.height != rh) continue;
+                // The snapshot copy samples this image, so it has to be usable that way; an HDR image that
+                // is only ever a colour attachment is not the scene image the reactive mask wants.
+                if (!(info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) continue;
+                c.reactiveAttachments.push_back({cv.image, info.format, rw, rh, (*colorLayouts)[k]});
+            }
+        }
+    }
     if (!d.engineOn.load(std::memory_order_relaxed) || !depth) return;
     View dv;
     if (!d.views.get(id(depth), dv)) return;
@@ -1731,12 +1858,86 @@ static void beginPass(Device& d, VkCommandBuffer cb, const std::vector<VkImageVi
     setViewports(d, cb, c, true);
 }
 
-static void endPass(Device& d, VkCommandBuffer cb)
+// Recorded while the pass is still open: the viewports go back to what the application set before the
+// pass closes.
+static void endPassInside(Device& d, VkCommandBuffer cb)
 {
     Command& c = command(d, cb);
     if (c.jittered) setViewports(d, cb, c, false);
+}
+
+// Called after the application's own end-of-render-pass call: the reactive snapshot is a compute pass with
+// image layout barriers, and a barrier cannot be recorded inside a render pass.
+static void endPass(Device& d, VkCommandBuffer cb)
+{
+    Command& c = command(d, cb);
     if (!c.census.empty()) event("main_pass_census", c.census + ",\"pipeline_binds\":" + std::to_string(c.passBinds));
     c.census.clear();
+    // Reactive snapshots: count which RGBA16F render-size attachment this frame's passes actually
+    // render (onEasuDispatch elects the scene image from these counts), and at the agreed points in
+    // the frame copy the scene into the engine's pre/post snapshot images for the autogen diff.
+    // pre  = end of the pass just before the immediate-effect pass (the first scene pass drawing
+    //        u_immediate_data shaders, learned from the pass's fragment modules); if that point is
+    //        not known yet, the first pass that renders the scene.
+    // post = end of every blended pass after that, so the last post covers all late blending.
+    if (d.reactiveOn.load(std::memory_order_relaxed))
+    {
+        bool haz = false;
+        for (uint64_t m : c.passMods)
+        {
+            std::string names;
+            if (d.gfxModules.get(m, names) && names.find("u_immediate_data") != std::string::npos) { haz = true; break; }
+        }
+        xpfsr::Engine* eng = nullptr;
+        bool doPre = false, doPost = false;
+        ReactiveAttachment snap{};
+        {
+            GuardLock l;
+            eng = d.engine.get();
+            if (eng && eng->reactiveActive())
+            {
+                for (const auto& ra : c.reactiveAttachments) ++d.reactiveCounts[id(ra.image)];
+                if (d.reactiveScene)
+                {
+                    bool hasScene = false;
+                    for (const auto& ra : c.reactiveAttachments)
+                        if (id(ra.image) == d.reactiveScene) { hasScene = true; break; }
+                    if (haz && hasScene && d.reactiveHazIdx < 0) d.reactiveHazIdx = int(d.reactivePassIdx);
+                    const int snapIdx = d.reactiveHazIdx - 1;
+                    if (hasScene && !d.reactiveOpaqueDone &&
+                        (snapIdx >= 0 ? int(d.reactivePassIdx) == snapIdx : true))
+                    {
+                        for (const auto& ra : c.reactiveAttachments)
+                            if (id(ra.image) == d.reactiveScene) { snap = ra; doPre = true; break; }
+                        d.reactiveOpaqueDone = true;
+                    }
+                    if (hasScene && d.reactiveOpaqueDone && c.passBlended > 0)
+                    {
+                        for (const auto& ra : c.reactiveAttachments)
+                            if (id(ra.image) == d.reactiveScene) { snap = ra; doPost = true; break; }
+                    }
+                }
+            }
+            ++d.reactivePassIdx;
+        }
+        if ((doPre || doPost) && eng)
+        {
+            // The snapshot pass is appended to this command buffer after everything X-Plane recorded in
+            // the pass, so it overwrites the compute bindings X-Plane had recorded. They are handed to the
+            // engine, which puts them back. If they cannot be worked out, skip the snapshot: leaving
+            // X-Plane with the wrong sets bound is worse than one frame without a mask.
+            xpfsr::ComputeState state;
+            if (computeBindings(d, c, state))
+            {
+                if (doPre) eng->onReactiveSnapshot(cb, {snap.image, snap.format, VkExtent2D{snap.w, snap.h}, snap.layout, true}, state);
+                if (doPost) eng->onReactiveSnapshot(cb, {snap.image, snap.format, VkExtent2D{snap.w, snap.h}, snap.layout, false}, state);
+            }
+            else if (++d.reactiveNoState <= 3)
+            {
+                event("reactive_no_compute_state", "\"presents\":" + std::to_string(d.presents) + ",\"pass\":" + std::to_string(d.reactivePassIdx));
+            }
+        }
+    }
     c.jittered = false;
     c.mainPass = false;
 }
@@ -1757,16 +1958,23 @@ static std::vector<VkImageView> passViews(Device& d, const VkRenderPassBeginInfo
 static void beginClassicPass(Device& d, VkCommandBuffer cb, const VkRenderPassBeginInfo* bi)
 {
     std::vector<VkImageView> colors;
+    std::vector<VkImageLayout> layouts;
     VkImageView              depth = VK_NULL_HANDLE;
     if (d.engineOn.load(std::memory_order_relaxed))
     {
         RenderPassInfo rp;
         if (!d.renderPasses.get(id(bi->renderPass), rp)) return;
         auto views = passViews(d, bi);
-        for (uint32_t i : rp.colors) if (i < views.size()) colors.push_back(views[i]);
+        for (uint32_t i : rp.colors)
+            if (i < views.size())
+            {
+                colors.push_back(views[i]);
+                auto it = rp.colorLayouts.find(i);
+                layouts.push_back(it != rp.colorLayouts.end() ? it->second : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            }
         for (uint32_t i : rp.depths) if (i < views.size()) depth = views[i];
     }
-    beginPass(d, cb, colors, depth);
+    beginPass(d, cb, colors, depth, layouts.empty() ? nullptr : &layouts);
 }
 
 template <class Info> static RenderPassInfo renderPassInfo(const Info* ci)
@@ -1780,6 +1988,7 @@ template <class Info> static RenderPassInfo renderPassInfo(const Info* ci)
         if (sp.pDepthStencilAttachment && sp.pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED)
             r.depths.push_back(sp.pDepthStencilAttachment->attachment);
     }
+    for (uint32_t i = 0; i < ci->attachmentCount; ++i) r.colorLayouts[i] = ci->pAttachments[i].finalLayout;
     return r;
 }
 
@@ -1839,6 +2048,18 @@ EXPORT VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice h, VkPipelineCache
                 dynamic |= st == VK_DYNAMIC_STATE_VIEWPORT || st == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT;
             }
         if (!dynamic) d->staticViewport.put(id(out[i]), true);
+        if (d->reactiveOn.load(std::memory_order_relaxed))
+        {
+            const VkPipelineColorBlendStateCreateInfo* bs = ci[i].pColorBlendState;
+            Gfx g;
+            g.blend = bs && bs->pAttachments && bs->attachmentCount > 0 && bs->pAttachments[0].blendEnable;
+            for (uint32_t k = 0; k < ci[i].stageCount; ++k)
+            {
+                if (ci[i].pStages[k].stage == VK_SHADER_STAGE_VERTEX_BIT)   g.vs = ci[i].pStages[k].module;
+                if (ci[i].pStages[k].stage == VK_SHADER_STAGE_FRAGMENT_BIT) g.fs = ci[i].pStages[k].module;
+            }
+            d->gfxPipelines.put(id(out[i]), g);
+        }
     }
     return r;
 }
@@ -1861,15 +2082,17 @@ BEGIN_PASS_2(vkCmdBeginRenderPass2KHR)
 EXPORT void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer cb)
 {
     HOOK_SCOPE(vkCmdEndRenderPass); auto d = device(cb);
-    endPass(*d, cb);
+    endPassInside(*d, cb);
     NEXT(d, vkCmdEndRenderPass)(cb);
+    endPass(*d, cb);
 }
 #define END_PASS_2(name)                                                       \
     EXPORT void VKAPI_CALL name(VkCommandBuffer cb, const VkSubpassEndInfo* ei) \
     {                                                                          \
         HOOK_SCOPE(name); auto d = device(cb);                                 \
-        endPass(*d, cb);                                                       \
+        endPassInside(*d, cb);                                                 \
         NEXT(d, name)(cb, ei);                                                 \
+        endPass(*d, cb);                                                       \
     }
 END_PASS_2(vkCmdEndRenderPass2)
 END_PASS_2(vkCmdEndRenderPass2KHR)
@@ -1880,9 +2103,13 @@ END_PASS_2(vkCmdEndRenderPass2KHR)
         HOOK_SCOPE(name); auto d = device(cb);                                             \
         NEXT(d, name)(cb, ri);                                                             \
         std::vector<VkImageView> colors;                                                   \
+        std::vector<VkImageLayout> layouts;                                                \
         for (uint32_t k = 0; k < ri->colorAttachmentCount; ++k)                            \
+        {                                                                                  \
             colors.push_back(ri->pColorAttachments[k].imageView);                          \
-        beginPass(*d, cb, colors, ri->pDepthAttachment ? ri->pDepthAttachment->imageView : VK_NULL_HANDLE); \
+            layouts.push_back(ri->pColorAttachments[k].imageLayout);                       \
+        }                                                                                  \
+        beginPass(*d, cb, colors, ri->pDepthAttachment ? ri->pDepthAttachment->imageView : VK_NULL_HANDLE, &layouts); \
     }
 BEGIN_RENDERING(vkCmdBeginRendering)
 BEGIN_RENDERING(vkCmdBeginRenderingKHR)
@@ -1891,8 +2118,9 @@ BEGIN_RENDERING(vkCmdBeginRenderingKHR)
     EXPORT void VKAPI_CALL name(VkCommandBuffer cb)        \
     {                                                      \
         HOOK_SCOPE(name); auto d = device(cb);             \
-        endPass(*d, cb);                                   \
+        endPassInside(*d, cb);                             \
         NEXT(d, name)(cb);                                 \
+        endPass(*d, cb);                                   \
     }
 END_RENDERING(vkCmdEndRendering)
 END_RENDERING(vkCmdEndRenderingKHR)
@@ -1930,6 +2158,32 @@ SET_VIEWPORT_WITH_COUNT(vkCmdSetViewportWithCountEXT)
 // dispatch is never handled from stale state (the engine then leaves EASU unchanged). Render-pass
 // and viewport state stays: clearing it inside a jittered pass would leave the jittered viewport set
 // after the pass.
+// Reactive: note the bound pipeline's blend state and fragment module for each draw of a pass, so
+// endPass can see whether the pass blended into the scene and which shaders it ran.
+static void noteDraw(Device& d, VkCommandBuffer cb)
+{
+    Command* c = findCommand(d, cb);
+    if (!c || !d.reactiveOn.load(std::memory_order_relaxed)) return;
+    Gfx g;
+    if (!d.gfxPipelines.get(id(c->gfx), g)) return;
+    if (g.blend) ++c->passBlended;
+    const uint64_t fs = id(g.fs);
+    if (fs && c->passMods.size() < 32 && std::find(c->passMods.begin(), c->passMods.end(), fs) == c->passMods.end())
+        c->passMods.push_back(fs);
+}
+#define DRAW_HOOK(name, signature, arguments)          \
+    EXPORT void VKAPI_CALL name signature              \
+    {                                                  \
+        HOOK_SCOPE(name); auto d = device(cb);         \
+        NEXT(d, name) arguments;                       \
+        noteDraw(*d, cb);                              \
+    }
+DRAW_HOOK(vkCmdDraw, (VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi), (cb, vc, ic, fv, fi))
+DRAW_HOOK(vkCmdDrawIndexed, (VkCommandBuffer cb, uint32_t ic, uint32_t iv, uint32_t fv, int32_t db, uint32_t fi), (cb, ic, iv, fv, db, fi))
+DRAW_HOOK(vkCmdDrawIndirect, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t dc, uint32_t ss), (cb, b, o, dc, ss))
+DRAW_HOOK(vkCmdDrawIndexedIndirect, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t dc, uint32_t ss), (cb, b, o, dc, ss))
+#undef DRAW_HOOK
+
 static void forgetBindings(Device& d, VkCommandBuffer cb)
 {
     Command& c = command(d, cb);
@@ -1984,6 +2238,7 @@ PFN_vkVoidFunction local(const char* name)
     MATCH(vkAllocateCommandBuffers); MATCH(vkFreeCommandBuffers); MATCH(vkDestroyCommandPool); MATCH(vkResetCommandPool);
     MATCH(vkBeginCommandBuffer); MATCH(vkResetCommandBuffer); MATCH(vkCmdBindPipeline); MATCH(vkCmdBindDescriptorSets);
     MATCH(vkCmdDispatch); MATCH(vkQueuePresentKHR); MATCH(vkQueueSubmit); MATCH(vkQueueSubmit2); MATCH(vkQueueSubmit2KHR);
+    MATCH(vkCmdDraw); MATCH(vkCmdDrawIndexed); MATCH(vkCmdDrawIndirect); MATCH(vkCmdDrawIndexedIndirect);
     MATCH(vkCmdBindDescriptorSets2); MATCH(vkCmdBindDescriptorSets2KHR); MATCH(vkCmdPushDescriptorSet); MATCH(vkCmdPushDescriptorSetKHR);
     MATCH(vkCmdPushDescriptorSetWithTemplate); MATCH(vkCmdPushDescriptorSetWithTemplateKHR); MATCH(vkCmdBindDescriptorBuffersEXT);
     MATCH(vkCmdSetDescriptorBufferOffsetsEXT); MATCH(vkCmdBindShadersEXT);
