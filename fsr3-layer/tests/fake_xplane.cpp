@@ -34,6 +34,11 @@
 // --zoom R multiplies the focal length by (1 + R) every frame (X-Plane's scroll-wheel zoom): the
 // projection changes between frames while u_reproj stays a pure camera move, as X-Plane's does
 // (live telemetry: rigid u_reproj at every FOV).
+// --no-usage-flags / --simultaneous-use: the frame's command buffers are begun with no usage flags or
+// with SIMULTANEOUS_USE. X-Plane 12.4.4-b4 with RADV passes ONE_TIME_SUBMIT; 12.4.4-r2 with the
+// NVIDIA driver passes SIMULTANEOUS_USE for every buffer. The layer replaces EASU in both.
+// --double-submit N: on frame N the recording is submitted, waited for, and submitted again, which
+// needs SIMULTANEOUS_USE to be legal (it is set automatically). The layer must notice and stop.
 // --split records SSR and EASU in two command buffers submitted in that order, as X-Plane does
 // (first live run: EASU never shared a recording with SSR). --split-reversed submits them in the
 // wrong order: a negative control for the layer's submission-order check.
@@ -46,8 +51,18 @@
 // is read back: with nothing upscaling, any difference between them is camera jitter left on, which
 // the screen would show as a shaking image. The JSON reports fsr_off_frame_diff.
 // Env:  FAKE_DEVICE=<name substring> (default llvmpipe), FAKE_VALIDATION=1, FAKE_SIZE (see kRW).
+// --surface=headless|x11|auto: how the swapchain's surface is made. VK_EXT_headless_surface is not
+//   implemented by every driver (NVIDIA does not), and creating a headless surface and then asking
+//   such a device about it faults inside the driver. auto uses an X11 window when DISPLAY is set and
+//   the harness was built with X11, and the headless surface otherwise.
 // Prints one JSON line: {"psnr_wall":..,"psnr_panel":..,"validation_errors":..}.
+#ifdef FAKE_X11
+#define VK_USE_PLATFORM_XLIB_KHR  // selects the Xlib surface types in the Vulkan headers
+#endif
 #include <vulkan/vulkan.h>
+#ifdef FAKE_X11
+#include <X11/Xlib.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -283,6 +298,12 @@ int main(int argc, char** argv)
     int load = 0, loadPools = 1, loadPersistent = 0, loadThreads = 0;
     const char* msaaSsr = nullptr;
     int fsrOffAfter = -1;
+    // How the frame's command buffers are begun: X-Plane passes ONE_TIME_SUBMIT in some builds
+    // (12.4.4-b4 with RADV) and SIMULTANEOUS_USE in others (12.4.4-r2 with the NVIDIA driver).
+    // --double-submit runs one recording twice, which only SIMULTANEOUS_USE makes legal.
+    VkCommandBufferUsageFlags cbFlags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    int doubleSubmit = -1;
+    const char* surfaceKind = "auto";
     for (int i = 3; i < argc; ++i)
     {
         if (!std::strcmp(argv[i], "--flip-reproj")) flip = true;
@@ -298,13 +319,39 @@ int main(int argc, char** argv)
         else if (!std::strcmp(argv[i], "--load-threads") && i + 1 < argc) loadThreads = std::max(0, atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--msaa-ssr") && i + 1 < argc) msaaSsr = argv[++i];
         else if (!std::strcmp(argv[i], "--fsr-off-after") && i + 1 < argc) fsrOffAfter = atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--no-usage-flags")) cbFlags = {};
+        else if (!std::strcmp(argv[i], "--surface") && i + 1 < argc) surfaceKind = argv[++i];
+        else if (!std::strcmp(argv[i], "--simultaneous-use")) cbFlags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        else if (!std::strcmp(argv[i], "--double-submit") && i + 1 < argc)
+        {
+            doubleSubmit = atoi(argv[++i]);
+            cbFlags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;  // replaying needs the flag, and a
+            // primary command buffer may not ask for it together with ONE_TIME_SUBMIT.
+        }
     }
     const char* deviceName = getenv("FAKE_DEVICE") ? getenv("FAKE_DEVICE") : "llvmpipe";
     const bool validation = getenv("FAKE_VALIDATION") && !std::strcmp(getenv("FAKE_VALIDATION"), "1");
 
     // ---- Instance, device, headless swapchain.
     Gpu g;
-    std::vector<const char*> layers, iext = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_EXT_headless_surface"};
+    // Which surface the swapchain will use, decided before the instance because the surface extension
+    // has to be enabled then. VK_EXT_headless_surface is missing on some drivers, and a surface one
+    // driver created cannot be asked about another driver's device, so X11 comes first when it works.
+    bool useX11Surface = false;
+#ifdef FAKE_X11
+    useX11Surface = std::strcmp(surfaceKind, "headless") && std::getenv("DISPLAY");
+#endif
+    if (!useX11Surface && !std::strcmp(surfaceKind, "x11"))
+    {
+        fprintf(stderr, "no X11 surface (built without X11, or no DISPLAY)\n");
+        return 77;
+    }
+    std::vector<const char*> layers, iext;
+    iext.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    // The literal, not VK_KHR_XLIB_SURFACE_EXTENSION_NAME: this line is outside the FAKE_X11 guard, and
+    // that macro is what brings the header declaring it in, so a build without the X11 headers needs a
+    // spelling that does not depend on them.
+    iext.push_back(useX11Surface ? "VK_KHR_xlib_surface" : "VK_EXT_headless_surface");
     if (validation) { layers.push_back("VK_LAYER_KHRONOS_validation"); iext.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME); }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "fake_xplane";
@@ -341,10 +388,35 @@ int main(int argc, char** argv)
     for (uint32_t i = 0; i < n; ++i)
         if ((fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) { g.family = i; break; }
 
-    VkSurfaceKHR surface;
-    VkHeadlessSurfaceCreateInfoEXT hs{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
-    CHECK(reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateHeadlessSurfaceEXT"))(
-        g.instance, &hs, nullptr, &surface));
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+#ifdef FAKE_X11
+    Display* xdisplay = nullptr;
+    Window   xwindow  = 0;
+#endif
+#ifdef FAKE_X11
+    if (useX11Surface)
+    {
+        xdisplay = XOpenDisplay(nullptr);
+        if (!xdisplay) { fprintf(stderr, "cannot open DISPLAY\n"); return 77; }
+        const int screen = DefaultScreen(xdisplay);
+        XSetWindowAttributes wa{};
+        wa.override_redirect = True;  // no window manager, and the window is never mapped
+        // The swapchain extent must fit the window, so the window takes the display size.
+        xwindow = XCreateWindow(xdisplay, DefaultRootWindow(xdisplay), -1000, -1000, int(kDW), int(kDH), 0,
+                                DefaultDepth(xdisplay, screen), InputOutput, DefaultVisual(xdisplay, screen),
+                                CWOverrideRedirect, &wa);
+        VkXlibSurfaceCreateInfoKHR xs{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
+        xs.dpy = xdisplay; xs.window = xwindow;
+        CHECK(vkCreateXlibSurfaceKHR(g.instance, &xs, nullptr, &surface));
+    }
+    else
+#endif
+    {
+        VkHeadlessSurfaceCreateInfoEXT hs{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+        CHECK(reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateHeadlessSurfaceEXT"))(
+            g.instance, &hs, nullptr, &surface));
+    }
+
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = g.family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
@@ -354,6 +426,8 @@ int main(int argc, char** argv)
     CHECK(vkCreateDevice(g.physical, &dci, nullptr, &g.device));
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
 
+    VkSwapchainKHR swapchain;
+    std::vector<VkImage> swapImages;
     VkSurfaceCapabilitiesKHR caps;
     CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical, surface, &caps));
     vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical, surface, &n, nullptr);
@@ -371,10 +445,9 @@ int main(int argc, char** argv)
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     sci.clipped = VK_TRUE;
-    VkSwapchainKHR swapchain;
     CHECK(vkCreateSwapchainKHR(g.device, &sci, nullptr, &swapchain));
     vkGetSwapchainImagesKHR(g.device, swapchain, &n, nullptr);
-    std::vector<VkImage> swapImages(n);
+    swapImages.resize(n);
     vkGetSwapchainImagesKHR(g.device, swapchain, &n, swapImages.data());
 
     // ---- X-Plane's shaders and descriptor interfaces.
@@ -831,10 +904,10 @@ int main(int argc, char** argv)
         const uint32_t ssrOffsets[2] = {uint32_t(slot * uboStride + 512), uint32_t(slot * uboStride + 1024)};
         const uint32_t easuOffset = uint32_t(slot * uboStride + 256);
 
-        uint32_t imageIndex;
+        uint32_t imageIndex = 0;
         CHECK(vkAcquireNextImageKHR(g.device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &imageIndex));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        bi.flags = cbFlags;
         CHECK(vkBeginCommandBuffer(cb, &bi));
         const auto loadT0 = std::chrono::steady_clock::now();
         if (!workers.empty())
@@ -997,9 +1070,22 @@ int main(int argc, char** argv)
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = &acquired; si.pWaitDstStageMask = &waitStage;
-        si.commandBufferCount = split ? 2 : 1; si.pCommandBuffers = split ? order : &cbs[0];
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &rendered[imageIndex];
+        si.commandBufferCount = split ? 2 : 1; si.pCommandBuffers = split ? order : &cbs[0];
         CHECK(vkQueueSubmit(g.queue, 1, &si, fence));
+        if (doubleSubmit == f)  // one recording reaching the queue twice, as SIMULTANEOUS_USE allows
+        {
+            CHECK(vkWaitForFences(g.device, 1, &fence, VK_TRUE, UINT64_MAX));
+            // The replay carries no semaphore waits: the acquire it would wait on was consumed by the
+            // first submission, so waiting it again would stall the queue instead of testing anything.
+            VkSubmitInfo again{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            again.commandBufferCount = si.commandBufferCount; again.pCommandBuffers = si.pCommandBuffers;
+            // No fence: the first submission's fence is already signaled, and a signaled fence may not be
+            // submitted (VUID-vkQueueSubmit-fence-00063). Then drain the queue, so the replay does not
+            // overlap the next frame re-recording this buffer.
+            CHECK(vkQueueSubmit(g.queue, 1, &again, VK_NULL_HANDLE));
+            CHECK(vkQueueWaitIdle(g.queue));
+        }
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered[imageIndex];
         pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &imageIndex;
@@ -1115,6 +1201,10 @@ int main(int argc, char** argv)
     vkDestroySwapchainKHR(g.device, swapchain, nullptr);
     vkDestroyDevice(g.device, nullptr);  // the layer's engine is destroyed here
     vkDestroySurfaceKHR(g.instance, surface, nullptr);
+#ifdef FAKE_X11
+    if (xwindow) XDestroyWindow(xdisplay, xwindow);
+    if (xdisplay) XCloseDisplay(xdisplay);
+#endif
     if (g.messenger)
         reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g.instance, "vkDestroyDebugUtilsMessengerEXT"))(
             g.instance, g.messenger, nullptr);

@@ -64,6 +64,7 @@ struct Engine::Impl {
     FN(vkDestroyPipelineLayout); FN(vkCreateComputePipelines); FN(vkDestroyPipeline); FN(vkCreateDescriptorPool);
     FN(vkDestroyDescriptorPool); FN(vkResetDescriptorPool); FN(vkAllocateDescriptorSets); FN(vkUpdateDescriptorSets);
     FN(vkCmdBindPipeline); FN(vkCmdBindDescriptorSets); FN(vkCmdPushConstants); FN(vkCmdDispatch); FN(vkCmdPipelineBarrier);
+    FN(vkCmdFillBuffer); FN(vkCmdCopyBuffer);
     FN(vkGetPhysicalDeviceMemoryProperties);
     FN(vkCreateQueryPool); FN(vkDestroyQueryPool); FN(vkCmdResetQueryPool); FN(vkCmdWriteTimestamp); FN(vkGetQueryPoolResults);
 #undef FN
@@ -81,9 +82,12 @@ struct Engine::Impl {
     VkBuffer         projHistoryBuffer = VK_NULL_HANDLE;  // inputs.comp ProjHistory: u_proj of the last two SSR passes
     VkDeviceMemory   projHistoryMemory = VK_NULL_HANDLE;
     bool             projHistoryValid  = false;
-    VkBuffer         telemetryBuffer = VK_NULL_HANDLE;
+    VkBuffer         telemetryBuffer = VK_NULL_HANDLE;      // device local: the shader atomics into it
     VkDeviceMemory   telemetryMemory = VK_NULL_HANDLE;
+    VkBuffer         telemetryStaging = VK_NULL_HANDLE;     // copied out each frame, read by the CPU
+    VkDeviceMemory   telemetryStagingMemory = VK_NULL_HANDLE;
     uint8_t*         telemetryMapped = nullptr;
+    uint32_t         telemetryCleared = 0xffffffffu;  // slot whose device-local record was filled this frame
 
     struct Image {
         VkImage           image  = VK_NULL_HANDLE;
@@ -138,6 +142,10 @@ struct Engine::Impl {
     uint64_t        jitteredFrames = 0;
     std::chrono::steady_clock::time_point lastFsr{};
     uint64_t        ssrCount = 0, easuCount = 0, replaced = 0;
+    // Dispatches layer.cpp refused before the engine could see them: counted so that the status and
+    // the summary still appear when X-Plane is doing the upscale but the mod never got to it.
+    uint64_t        layerRefusals = 0, statusLayerRefusals = 0;
+    std::string     layerRefusalReason;
     std::string     lastReason;
     uint64_t        statusEasu = 0, statusReplaced = 0;  // counts at the previous status
     std::chrono::steady_clock::time_point statusTime = std::chrono::steady_clock::now();
@@ -188,6 +196,7 @@ struct Engine::Impl {
         LOAD(vkCreateComputePipelines); LOAD(vkDestroyPipeline); LOAD(vkCreateDescriptorPool); LOAD(vkDestroyDescriptorPool);
         LOAD(vkResetDescriptorPool); LOAD(vkAllocateDescriptorSets); LOAD(vkUpdateDescriptorSets); LOAD(vkCmdBindPipeline);
         LOAD(vkCmdBindDescriptorSets); LOAD(vkCmdPushConstants); LOAD(vkCmdDispatch); LOAD(vkCmdPipelineBarrier);
+        LOAD(vkCmdFillBuffer); LOAD(vkCmdCopyBuffer);
         LOAD(vkCreateQueryPool); LOAD(vkDestroyQueryPool); LOAD(vkCmdResetQueryPool); LOAD(vkCmdWriteTimestamp);
         LOAD(vkGetQueryPoolResults);
 #undef LOAD
@@ -304,19 +313,34 @@ struct Engine::Impl {
         qi.queryType  = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = kFrames * 2 * kTsKinds;
         check(vkCreateQueryPool(device, &qi, nullptr, &queries), "vkCreateQueryPool");
+        // The record is written by the shader's atomics, so it has to be device local: host visible
+        // memory is system memory on NVIDIA, and an atomicAdd that crosses PCIe costs the inputs pass
+        // tens of milliseconds of GPU time per frame. The CPU reads a copy made at the end of the pass.
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size  = kFrames * kTelemetryStride;
-        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        // TRANSFER_DST as well: each frame's slot is zeroed with vkCmdFillBuffer before the pass writes it.
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         check(vkCreateBuffer(device, &bi, nullptr, &telemetryBuffer), "vkCreateBuffer");
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device, telemetryBuffer, &req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize  = req.size;
-        ai.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        ai.memoryTypeIndex = memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkAllocateMemory(device, &ai, nullptr, &telemetryMemory), "vkAllocateMemory");
         check(vkBindBufferMemory(device, telemetryBuffer, telemetryMemory, 0), "vkBindBufferMemory");
+        VkBufferCreateInfo si{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        si.size  = kFrames * kTelemetryStride;
+        si.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        check(vkCreateBuffer(device, &si, nullptr, &telemetryStaging), "vkCreateBuffer");
+        VkMemoryRequirements sreq;
+        vkGetBufferMemoryRequirements(device, telemetryStaging, &sreq);
+        VkMemoryAllocateInfo sai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        sai.allocationSize  = sreq.size;
+        sai.memoryTypeIndex = memoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        check(vkAllocateMemory(device, &sai, nullptr, &telemetryStagingMemory), "vkAllocateMemory");
+        check(vkBindBufferMemory(device, telemetryStaging, telemetryStagingMemory, 0), "vkBindBufferMemory");
         void* mapped = nullptr;
-        check(vkMapMemory(device, telemetryMemory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+        check(vkMapMemory(device, telemetryStagingMemory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
         telemetryMapped = static_cast<uint8_t*>(mapped);
         std::memset(telemetryMapped, 0, kFrames * kTelemetryStride);
     }
@@ -392,7 +416,7 @@ struct Engine::Impl {
         if (poolEpoch[slot] != presents)
         {
             vkResetDescriptorPool(device, pools[slot], 0);
-            std::memset(telemetryMapped + slot * kTelemetryStride, 0, kTelemetryStride);
+            telemetryCleared = 0xffffffffu;  // the record is device local now: ssr() clears it on the GPU
             poolEpoch[slot] = presents;
         }
         return slot;
@@ -435,7 +459,25 @@ struct Engine::Impl {
 
     void submit(Writer& w) { vkUpdateDescriptorSets(device, static_cast<uint32_t>(w.writes.size()), w.writes.data(), 0, nullptr); }
 
-    VkDescriptorBufferInfo telemetrySlot() { return {telemetryBuffer, frameSlot() * VkDeviceSize(kTelemetryStride), sizeof(Telemetry)}; }
+    // The telemetry record lives in device local memory (the inputs shader atomics into it), so the
+    // CPU reads a copy made here. Called after the inputs pass, and again after copy_in, which fills
+    // the EASU constants of the same record.
+    void copyTelemetry(VkCommandBuffer cmd, uint32_t slot)
+    {
+        // The record is copied into one staging slot twice per frame, once after the inputs pass and
+        // once after copy_in, so the barrier orders this copy against the previous one as well: both
+        // sides name the transfer write, not only the shader's access.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        const VkDeviceSize off = slot * VkDeviceSize(kTelemetryStride);
+        const VkBufferCopy   cp{off, off, kTelemetryStride};
+        vkCmdCopyBuffer(cmd, telemetryBuffer, telemetryStaging, 1, &cp);
+    }
+
+    VkDescriptorBufferInfo telemetrySlot(uint32_t slot) { return {telemetryBuffer, slot * VkDeviceSize(kTelemetryStride), sizeof(Telemetry)}; }
 
     void restore(VkCommandBuffer cmd, const ComputeState& s)
     {
@@ -472,6 +514,7 @@ struct Engine::Impl {
             log("ssr_skipped", "\"reason\":\"descriptor_pool_exhausted\"");
             return 0;
         }
+        const uint32_t tSlot = frameSlot();
         Writer w(set);
         w.image(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, b.pos, b.posLayout);
         w.image(1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, b.vel, b.velLayout);
@@ -479,16 +522,23 @@ struct Engine::Impl {
         w.buffer(3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b.ssrData);
         w.image(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, depth.view, VK_IMAGE_LAYOUT_GENERAL);
         w.image(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, motion.view, VK_IMAGE_LAYOUT_GENERAL);
-        w.buffer(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, telemetrySlot());
+        w.buffer(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {telemetryBuffer, tSlot * VkDeviceSize(kTelemetryStride), sizeof(Telemetry)});
         w.buffer(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {projHistoryBuffer, 0, VK_WHOLE_SIZE});
         submit(w);
 
         stamp(cmd, kTsInputs, true);
-        // The previous inputs pass wrote ProjHistory (read now) and read the slot written now.
+        if (telemetryCleared != tSlot)
+        {
+            vkCmdFillBuffer(cmd, telemetryBuffer, tSlot * VkDeviceSize(kTelemetryStride), kTelemetryStride, 0);
+            telemetryCleared = tSlot;
+        }
+        // The previous inputs pass wrote ProjHistory (read now) and read the slot written now, and the
+        // fill above wrote that slot from the transfer stage.
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                              nullptr);
         // Last frame's FSR read these images: execution dependency only (write-after-read).
         barrier(cmd, depth, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
@@ -502,6 +552,8 @@ struct Engine::Impl {
         vkCmdDispatch(cmd, (b.extent.width + 7) / 8, (b.extent.height + 7) / 8, 1);
         barrier(cmd, depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         barrier(cmd, motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        // The record is copied out here; the atomics that built it stayed on the GPU.
+        copyTelemetry(cmd, tSlot);
         stamp(cmd, kTsInputs, false);
         restore(cmd, state);
 
@@ -574,6 +626,9 @@ struct Engine::Impl {
         if (r == "no_new_ssr_inputs")
             return "X-Plane's screen-space reflection pass, which supplies the depth FSR 3.1 needs, did not run before the upscale.";
         if (r == "downscale") return "X-Plane's FSR setting is not upscaling.";
+        if (r == "command_buffer_submitted_twice")
+            return "X-Plane ran one command-buffer recording more than once.\n"
+                   "FSR 3.1 is built for one recording per frame, so this mod leaves every pass to X-Plane for the rest of this session.";
         if (r.empty()) return "unknown.";
         return "internal check '" + r + "' failed (details in the fsr3-*.jsonl log).";
     }
@@ -586,8 +641,10 @@ struct Engine::Impl {
         statusTime = now;
         const std::string window = " in the last " + std::to_string(seconds) + " s";
         const uint64_t easu = easuCount - statusEasu, done = replaced - statusReplaced;
+        const uint64_t refused = layerRefusals - statusLayerRefusals;
         statusEasu     = easuCount;
         statusReplaced = replaced;
+        statusLayerRefusals = layerRefusals;
         const std::string sizes =
             fsr ? std::to_string(fsr->render.width) + "x" + std::to_string(fsr->render.height) + " -> " + std::to_string(fsr->display.width) +
                       "x" + std::to_string(fsr->display.height)
@@ -598,7 +655,10 @@ struct Engine::Impl {
         if (fsrGpuMs > 0) std::snprintf(gpuText, sizeof gpuText, ", %.2f ms of GPU time per frame", fsrGpuMs);
         auto frames = [](uint64_t n) { return std::to_string(n) + (n == 1 ? " frame" : " frames"); };
         std::string text;
-        if (easu == 0)
+        if (easu == 0 && refused > 0)
+            text = "NOT USED: X-Plane ran its FSR upscale " + frames(refused) + window +
+                   ", but this mod left that pass to X-Plane because: " + plainReason(layerRefusalReason) + "\n";
+        else if (easu == 0)
             text = "WAITING: X-Plane's FSR upscale is not running, so there is nothing to replace.\n"
                    "To use FSR 3.1, set Settings > Graphics > Rendering Resolution (FSR Supersampling) to anything but Off.\n";
         else if (done == easu)
@@ -619,6 +679,15 @@ struct Engine::Impl {
             log("easu_unchanged", "\"reason\":\"" + reason + "\",\"easu_dispatches\":" + std::to_string(easuCount) + extra);
         lastReason = statusReason = reason;
         return false;
+    }
+
+    // A dispatch layer.cpp turned down before calling onSsr/onEasu (its own checks on what X-Plane
+    // recorded). The engine never saw it, so it counts here for the status and the summary.
+    void noteRefusal(const std::string& reason)
+    {
+        ++layerRefusals;
+        layerRefusalReason = reason;
+        statusReason       = reason;
     }
 
     static FfxResource resource(Image& im, const wchar_t* name, FfxResourceStates state, FfxResourceUsage usage)
@@ -668,7 +737,7 @@ struct Engine::Impl {
             w.image(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, b.input, b.inputLayout);
             w.image(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, f.color.view, VK_IMAGE_LAYOUT_GENERAL);
             w.buffer(2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b.constants);
-            w.buffer(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, telemetrySlot());
+            w.buffer(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, telemetrySlot(frameSlot()));
             submit(w);
         }
         barrier(cmd, f.color, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
@@ -678,6 +747,7 @@ struct Engine::Impl {
         vkCmdPushConstants(cmd, copyIn.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pin), &pin);
         vkCmdDispatch(cmd, (b.inputExtent.width + 7) / 8, (b.inputExtent.height + 7) / 8, 1);
         barrier(cmd, f.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        copyTelemetry(cmd, frameSlot());  // copy_in filled in the EASU constants of this frame's record
 
         // 2. FSR 3.1. Its own resources start UNDEFINED; the backend returns each to the declared state.
         for (Image* im : {&f.output, &f.dilatedDepth, &f.dilatedMotion, &f.prevNearestDepth})
@@ -884,7 +954,7 @@ struct Engine::Impl {
         }
         // Every 10 s while the pipeline is active: what ran, what was refused, the submit order, and
         // the GPU time of the layer's passes and of X-Plane's own EASU when it ran.
-        if (ssrCount + easuCount > 0 && now - lastSummary >= std::chrono::seconds(10))
+        if (ssrCount + easuCount + layerRefusals > 0 && now - lastSummary >= std::chrono::seconds(10))
         {
             lastSummary = now;
             auto gpu = [&](int k) { return gpuCount[k] ? gpuMsSum[k] / gpuCount[k] : 0.0; };
@@ -898,7 +968,8 @@ struct Engine::Impl {
                                    std::to_string(replaced) + ",\"same_recording_reads\":" + std::to_string(sameRecordingReads) +
                                    ",\"reads_checked\":" + std::to_string(readsChecked) + ",\"in_order\":" + std::to_string(readsInOrder) +
                                    ",\"missing\":" + std::to_string(readsMissing) + ",\"overwritten\":" + std::to_string(readsOverwritten) +
-                                   ",\"cross_queue\":" + std::to_string(readsCrossQueue) + ",\"last_refusal\":\"" + lastReason + "\"" + gpuFields);
+                                   ",\"cross_queue\":" + std::to_string(readsCrossQueue) + ",\"last_refusal\":\"" + lastReason + "\"" +
+                                   ",\"layer_refusals\":" + std::to_string(layerRefusals) + gpuFields);
             writeStatus(fsrGpuMs, now);
         }
         for (auto it = graveyard.begin(); it != graveyard.end();)
@@ -933,6 +1004,8 @@ struct Engine::Impl {
         if (projHistoryMemory) vkFreeMemory(device, projHistoryMemory, nullptr);
         if (telemetryBuffer) vkDestroyBuffer(device, telemetryBuffer, nullptr);
         if (telemetryMemory) vkFreeMemory(device, telemetryMemory, nullptr);
+        if (telemetryStaging) vkDestroyBuffer(device, telemetryStaging, nullptr);
+        if (telemetryStagingMemory) vkFreeMemory(device, telemetryStagingMemory, nullptr);
         for (Pass* p : {&inputs2D, &inputsArray, &copyIn, &copyOut}) destroyPass(*p);
     }
 };
@@ -966,6 +1039,12 @@ void Engine::onSubmitted(VkQueue queue, uint64_t submitCall, uint64_t recording,
 {
     std::lock_guard<std::mutex> l(lock_);
     impl_->submitted(queue, submitCall, recording, events);
+}
+
+void Engine::noteLayerRefusal(const std::string& reason)
+{
+    std::lock_guard<std::mutex> l(lock_);
+    impl_->noteRefusal(reason);
 }
 
 bool Engine::jitter(float& x, float& y)
