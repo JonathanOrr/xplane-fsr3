@@ -112,7 +112,11 @@ with tempfile.TemporaryDirectory() as tmp:
                            + ([('split_rev', dict(layer, XP_FSR3='replace'), ['--split-reversed'])] if lavapipe else [])):
         out = tmp / case
         out.mkdir()
-        cases[case] = run(case, env, args, out, validate=case not in ('split_rev', 'msaa'))
+        # simul_double replays one recording twice, which is undefined: the validators' state model then
+        # reports layout and hazard mismatches that are the undefined behaviour, not a layer bug. So it
+        # runs with validation off, like the two other cases whose API misuse is the point.
+        cases[case] = run(case, env, args, out,
+                          validate=case not in ('split_rev', 'msaa', 'simul_double'))
         cases[case]['image'] = (out / 'output.ppm').read_bytes()
 
     for case, r in cases.items():

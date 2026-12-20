@@ -1080,7 +1080,11 @@ int main(int argc, char** argv)
             // first submission, so waiting it again would stall the queue instead of testing anything.
             VkSubmitInfo again{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             again.commandBufferCount = si.commandBufferCount; again.pCommandBuffers = si.pCommandBuffers;
-            CHECK(vkQueueSubmit(g.queue, 1, &again, fence));
+            // No fence: the first submission's fence is already signaled, and a signaled fence may not be
+            // submitted (VUID-vkQueueSubmit-fence-00063). Then drain the queue, so the replay does not
+            // overlap the next frame re-recording this buffer.
+            CHECK(vkQueueSubmit(g.queue, 1, &again, VK_NULL_HANDLE));
+            CHECK(vkQueueWaitIdle(g.queue));
         }
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered[imageIndex];
