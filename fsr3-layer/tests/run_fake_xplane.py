@@ -8,6 +8,7 @@ Cases (each with the Khronos validation layer when it is unpacked in third_party
   observe   XP_FSR3=observe: the layer runs everything into its own images only.
   r_*       the same with --raster: the G-buffer is drawn as geometry (pos/vel = the depth and stencil
             views of the depth buffer, as in X-Plane), so the layer finds the main pass and jitters it.
+  r_reactive replace with --raster --reactive-scene and XP_FSR3_REACTIVE=1: exercises reactive snapshots.
   split     replace, with SSR and EASU in two command buffers (as X-Plane records them); r_split with --raster.
   r_zoom_*  --raster with --zoom 0.01 (scroll-wheel zoom: the projection changes every frame while
             u_reproj stays rigid). Before the layer used the previous frame's u_proj, FSR scored
@@ -17,6 +18,12 @@ Cases (each with the Khronos validation layer when it is unpacked in third_party
             jitter without FSR 3.1, so jitter left on shakes the picture (seen live in 0.1.x).
   split_rev the two buffers submitted in the wrong order, without validation (Lavapipe only): the
             layer must report the read as "missing" (negative control for its submission-order check).
+  no_flags  replace, with the frame's command buffers begun with no usage flags: every EASU must still
+            be replaced (the layer's rule is one submission per recording, not the ONE_TIME_SUBMIT hint).
+  simul_use replace, with SIMULTANEOUS_USE, which X-Plane 12.4.4-r2 with the NVIDIA driver sets on every
+            command buffer: every EASU must still be replaced.
+  simul_double the same with one recording submitted twice: the layer must notice and stop replacing
+            anything for the rest of the run (negative control for the layer's own requirement).
 Checks: no validation errors; the layer engaged every frame after the first; on the moving wall
 FSR beats EASU and the flipped control is worse than correct vectors; observe leaves the output
 byte-identical to baseline. Uploaded (unjittered) cases: the static panel is reported, not checked,
@@ -39,11 +46,18 @@ frames = '48'
 def run(case, extra_env, args, out, validate=True):
     env = dict(os.environ, FAKE_DEVICE=device, XP_FSR3_OUTPUT=str(out))
     env.pop('XP_FSR3', None)
+    env.pop('XP_FSR3_REACTIVE', None)
+    env.pop('FAKE_SYNC_VALIDATION', None)
     env.pop('VK_INSTANCE_LAYERS', None)
     paths = [str(build)]
-    if validate and validation.exists():
+    distro_validation = Path('/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json')
+    if validate and (validation.exists() or distro_validation.exists()):
         env['FAKE_VALIDATION'] = '1'
-        paths.append(str(validation))
+        # Synchronization validation, not only the API checks: it is the one that looks at whether the
+        # layer's barriers really order what they touch.
+        env['FAKE_SYNC_VALIDATION'] = '1'
+        if validation.exists():
+            paths.append(str(validation))
     env['VK_ADD_LAYER_PATH'] = ':'.join(paths)
     env.update(extra_env)
     p = subprocess.run([str(build / 'fake_xplane'), str(build / 'xp/ssr_deferred_1.spv'), str(build / 'xp/fsr_4.spv'),
@@ -94,11 +108,25 @@ with tempfile.TemporaryDirectory() as tmp:
                             # MSAA on: X-Plane's multisampled SSR instead of the regular one. FSR 3.1 must
                             # step aside and say why (validation off: the MSAA dispatch is recorded
                             # without bindings into a buffer that is never submitted).
-                            ('msaa', dict(layer, XP_FSR3='replace'), ['--msaa-ssr', str(build / 'xp/ssr_deferred_2.spv')])]
+                            ('msaa', dict(layer, XP_FSR3='replace'), ['--msaa-ssr', str(build / 'xp/ssr_deferred_2.spv')]),
+                            # How the frame's command buffers are begun. X-Plane 12.4.4-b4 with RADV passes
+                            # ONE_TIME_SUBMIT, 12.4.4-r2 with the NVIDIA driver SIMULTANEOUS_USE, and other
+                            # builds nothing: the layer's rule is that a recording reaches the queue once,
+                            # which it checks at submission, so all three must work. Submitting one recording
+                            # twice is what it cannot follow (fake_xplane sets the flag --double-submit needs).
+                            ('no_flags', dict(layer, XP_FSR3='replace'), ['--no-usage-flags']),
+                            ('simul_use', dict(layer, XP_FSR3='replace'), ['--simultaneous-use']),
+                            ('simul_double', dict(layer, XP_FSR3='replace'), ['--double-submit', '24'])]
+                           + [('r_reactive', dict(layer, XP_FSR3='replace', XP_FSR3_REACTIVE='1'),
+                               raster + ['--reactive-scene'])]
                            + ([('split_rev', dict(layer, XP_FSR3='replace'), ['--split-reversed'])] if lavapipe else [])):
         out = tmp / case
         out.mkdir()
-        cases[case] = run(case, env, args, out, validate=case not in ('split_rev', 'msaa'))
+        # simul_double replays one recording twice, which is undefined: the validators' state model then
+        # reports layout and hazard mismatches that are the undefined behaviour, not a layer bug. So it
+        # runs with validation off, like the two other cases whose API misuse is the point.
+        cases[case] = run(case, env, args, out,
+                          validate=case not in ('split_rev', 'msaa', 'simul_double'))
         cases[case]['image'] = (out / 'output.ppm').read_bytes()
 
     for case, r in cases.items():
@@ -128,6 +156,27 @@ with tempfile.TemporaryDirectory() as tmp:
         failures.append('msaa: EASU replaced, or the MSAA scene SSR not noticed')
     if not any(e['event'] == 'easu_unchanged' and e.get('reason') == 'msaa' for e in msaa['log']):
         failures.append(f"msaa: refusals {sorted({e.get('reason') for e in msaa['log'] if e['event'] == 'easu_unchanged'})}, expected msaa")
+    # Command buffer usage flags: the layer's requirement is that a recording reaches the queue once,
+    # which it checks where it can see it, not from the hints in the usage flags.
+    nf, su, ds = cases['no_flags'], cases['simul_use'], cases['simul_double']
+    refused = lambda r: [e for e in r['log'] if e['event'] in ('easu_unchanged', 'easu_unusable', 'ssr_unusable')]
+    for name in ('no_flags', 'simul_use'):
+        r = cases[name]
+        if refused(r):
+            failures.append(f'{name}: the layer refused command buffers it should replace: {refused(r)[:3]}')
+        if not any(e['event'] == 'easu_replaced' for e in r['log']):
+            failures.append(f'{name}: EASU never replaced')
+        for k in ('psnr_wall', 'psnr_panel'):
+            if abs(r[k] - fsr[k]) > 0.2:
+                failures.append(f"{name}: {k} {r[k]:.2f} dB vs {fsr[k]:.2f} dB with ONE_TIME_SUBMIT")
+    aside = [e for e in ds['log'] if e['event'] == 'stepped_aside']
+    if not aside:
+        failures.append('simul_double: the layer replaced EASU in a recording that reached the queue twice')
+    if not any(e.get('reason') == 'command_buffer_submitted_twice' for e in refused(ds)):
+        failures.append(f"simul_double: refusal reasons {sorted({e.get('reason') for e in refused(ds)})}, "
+                        'expected command_buffer_submitted_twice')
+    if ds['image'] != base['image']:
+        failures.append('simul_double: after stepping aside the output still differs from X-Plane\'s EASU')
     if cases['observe']['image'] != base['image']:
         failures.append('observe: output differs from baseline')
     if not any(e['event'] == 'easu_unchanged' and e.get('reason') == 'observe_mode' for e in cases['observe']['log']):
@@ -153,6 +202,30 @@ with tempfile.TemporaryDirectory() as tmp:
         failures.append(f'raster: main_depth via {vias}, expected exactly one via gbuffer_is_depth')
     if not any(e['event'] == 'main_pass_census' for e in rr['log']):
         failures.append('raster: no main_pass_census event')
+    if any(e['event'] in ('reactive_snapshot', 'reactive_generated') for e in rr['log']):
+        failures.append('r_replace: reactive path ran without XP_FSR3_REACTIVE=1')
+    if 'r_reactive' in cases:
+        reactive = cases['r_reactive']
+        snapshots = [e for e in reactive['log'] if e['event'] == 'reactive_snapshot']
+        if not snapshots or {e.get('opaque') for e in snapshots} != {True, False}:
+            failures.append(f'r_reactive: snapshots {snapshots[:4]}, expected opaque and blended snapshots')
+        reactive_errors = [e for e in reactive['log'] if e['event'] in
+                           ('reactive_no_compute_state', 'reactive_view_failed', 'reactive_skipped')]
+        if reactive_errors:
+            failures.append(f'r_reactive: reactive path errors {reactive_errors[:4]}')
+        generated = [e for e in reactive['log'] if e['event'] == 'reactive_generated']
+        if not generated or not any(e.get('count', 0) > 0 for e in generated):
+            failures.append('r_reactive: no reactive_generated counter; mask was not applied to the upscaler')
+        summary = [e for e in reactive['log'] if e['event'] == 'reactive_summary']
+        if len(summary) != 1 or summary[0].get('generated', 0) < int(frames) - 5:
+            failures.append(f'r_reactive: mask was not generated throughout the run: {summary}')
+        if reactive['reactive_push_mismatches']:
+            failures.append(f"r_reactive: compute push constants changed in {reactive['reactive_push_mismatches']} frames")
+        # The mask changes which pixels reject frame history, so the picture moves a little; it must
+        # not fall apart. (The side image the mask is learned from is not what is shown here.)
+        for k in ('psnr_wall', 'psnr_panel'):
+            if abs(reactive[k] - rr[k]) > 2.0:
+                failures.append(f"r_reactive: {k} {reactive[k]:.2f} dB vs r_replace {rr[k]:.2f} dB (tolerance 2 dB)")
     if cases['r_observe']['image'] != rb['image']:
         failures.append('raster observe: output differs from baseline (observe must not jitter)')
     # Separate command buffers: every EASU replaced, every read submitted after its SSR, same quality.
@@ -194,6 +267,11 @@ with tempfile.TemporaryDirectory() as tmp:
     telemetry = [e for e in fsr['log'] if e['event'] == 'telemetry']
     if not telemetry or abs(telemetry[-1]['fov_y'] - 1.0471976) > 1e-4:
         failures.append(f'telemetry: fov_y {telemetry[-1]["fov_y"] if telemetry else None}, expected 1.0471976')
+    # The counters are atomics into a device local buffer copied out afterwards: a broken copy or a
+    # shader that stopped counting shows up here as zeros, while the matrices would still read fine.
+    last = telemetry[-1] if telemetry else {}
+    if not 0 < last.get('local_pixels', 0) <= 640 * 360:
+        failures.append(f'telemetry: local_pixels {last.get("local_pixels")}, expected ~57600 (the cockpit quarter)')
 
 print('FAIL\n  ' + '\n  '.join(failures) if failures else 'PASS')
 sys.exit(1 if failures else 0)

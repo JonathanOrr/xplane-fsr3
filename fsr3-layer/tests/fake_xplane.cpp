@@ -34,6 +34,11 @@
 // --zoom R multiplies the focal length by (1 + R) every frame (X-Plane's scroll-wheel zoom): the
 // projection changes between frames while u_reproj stays a pure camera move, as X-Plane's does
 // (live telemetry: rigid u_reproj at every FOV).
+// --no-usage-flags / --simultaneous-use: the frame's command buffers are begun with no usage flags or
+// with SIMULTANEOUS_USE. X-Plane 12.4.4-b4 with RADV passes ONE_TIME_SUBMIT; 12.4.4-r2 with the
+// NVIDIA driver passes SIMULTANEOUS_USE for every buffer. The layer replaces EASU in both.
+// --double-submit N: on frame N the recording is submitted, waited for, and submitted again, which
+// needs SIMULTANEOUS_USE to be legal (it is set automatically). The layer must notice and stop.
 // --split records SSR and EASU in two command buffers submitted in that order, as X-Plane does
 // (first live run: EASU never shared a recording with SSR). --split-reversed submits them in the
 // wrong order: a negative control for the layer's submission-order check.
@@ -46,8 +51,18 @@
 // is read back: with nothing upscaling, any difference between them is camera jitter left on, which
 // the screen would show as a shaking image. The JSON reports fsr_off_frame_diff.
 // Env:  FAKE_DEVICE=<name substring> (default llvmpipe), FAKE_VALIDATION=1, FAKE_SIZE (see kRW).
+// --surface=headless|x11|auto: how the swapchain's surface is made. VK_EXT_headless_surface is not
+//   implemented by every driver (NVIDIA does not), and creating a headless surface and then asking
+//   such a device about it faults inside the driver. auto uses an X11 window when DISPLAY is set and
+//   the harness was built with X11, and the headless surface otherwise.
 // Prints one JSON line: {"psnr_wall":..,"psnr_panel":..,"validation_errors":..}.
+#ifdef FAKE_X11
+#define VK_USE_PLATFORM_XLIB_KHR  // selects the Xlib surface types in the Vulkan headers
+#endif
 #include <vulkan/vulkan.h>
+#ifdef FAKE_X11
+#include <X11/Xlib.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -58,6 +73,7 @@
 #include <cstring>
 #include <fstream>
 #include <condition_variable>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -274,6 +290,7 @@ int main(int argc, char** argv)
 {
     if (argc < 3) { fprintf(stderr, "usage: fake_xplane <ssr_deferred_1.spv> <fsr_4.spv> [--flip-reproj] [--frames N] [--out DIR]\n"); return 2; }
     bool flip = false;
+    bool reactiveSceneFlag = false;
     int frames = 48;
     std::string out;
     const char* rasterVert = nullptr;
@@ -283,12 +300,19 @@ int main(int argc, char** argv)
     int load = 0, loadPools = 1, loadPersistent = 0, loadThreads = 0;
     const char* msaaSsr = nullptr;
     int fsrOffAfter = -1;
+    // How the frame's command buffers are begun: X-Plane passes ONE_TIME_SUBMIT in some builds
+    // (12.4.4-b4 with RADV) and SIMULTANEOUS_USE in others (12.4.4-r2 with the NVIDIA driver).
+    // --double-submit runs one recording twice, which only SIMULTANEOUS_USE makes legal.
+    VkCommandBufferUsageFlags cbFlags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    int doubleSubmit = -1;
+    const char* surfaceKind = "auto";
     for (int i = 3; i < argc; ++i)
     {
         if (!std::strcmp(argv[i], "--flip-reproj")) flip = true;
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!std::strcmp(argv[i], "--raster") && i + 2 < argc) { rasterVert = argv[++i]; rasterFrag = argv[++i]; }
+        else if (!std::strcmp(argv[i], "--reactive-scene")) reactiveSceneFlag = true;
         else if (!std::strcmp(argv[i], "--split")) split = true;
         else if (!std::strcmp(argv[i], "--split-reversed")) split = reversed = true;
         else if (!std::strcmp(argv[i], "--zoom") && i + 1 < argc) zoom = float(atof(argv[++i]));
@@ -298,18 +322,52 @@ int main(int argc, char** argv)
         else if (!std::strcmp(argv[i], "--load-threads") && i + 1 < argc) loadThreads = std::max(0, atoi(argv[++i]));
         else if (!std::strcmp(argv[i], "--msaa-ssr") && i + 1 < argc) msaaSsr = argv[++i];
         else if (!std::strcmp(argv[i], "--fsr-off-after") && i + 1 < argc) fsrOffAfter = atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--no-usage-flags")) cbFlags = {};
+        else if (!std::strcmp(argv[i], "--surface") && i + 1 < argc) surfaceKind = argv[++i];
+        else if (!std::strcmp(argv[i], "--simultaneous-use")) cbFlags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        else if (!std::strcmp(argv[i], "--double-submit") && i + 1 < argc)
+        {
+            doubleSubmit = atoi(argv[++i]);
+            cbFlags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;  // replaying needs the flag, and a
+            // primary command buffer may not ask for it together with ONE_TIME_SUBMIT.
+        }
     }
     const char* deviceName = getenv("FAKE_DEVICE") ? getenv("FAKE_DEVICE") : "llvmpipe";
     const bool validation = getenv("FAKE_VALIDATION") && !std::strcmp(getenv("FAKE_VALIDATION"), "1");
+    const bool syncValidation = validation && getenv("FAKE_SYNC_VALIDATION") && !std::strcmp(getenv("FAKE_SYNC_VALIDATION"), "1");
+    const bool reactiveSceneEnabled = reactiveSceneFlag && rasterVert != nullptr;
 
     // ---- Instance, device, headless swapchain.
     Gpu g;
-    std::vector<const char*> layers, iext = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_EXT_headless_surface"};
+    // Which surface the swapchain will use, decided before the instance because the surface extension
+    // has to be enabled then. VK_EXT_headless_surface is missing on some drivers, and a surface one
+    // driver created cannot be asked about another driver's device, so X11 comes first when it works.
+    bool useX11Surface = false;
+#ifdef FAKE_X11
+    useX11Surface = std::strcmp(surfaceKind, "headless") && std::getenv("DISPLAY");
+#endif
+    if (!useX11Surface && !std::strcmp(surfaceKind, "x11"))
+    {
+        fprintf(stderr, "no X11 surface (built without X11, or no DISPLAY)\n");
+        return 77;
+    }
+    std::vector<const char*> layers, iext;
+    iext.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    // The literal, not VK_KHR_XLIB_SURFACE_EXTENSION_NAME: this line is outside the FAKE_X11 guard, and
+    // that macro is what brings the header declaring it in, so a build without the X11 headers needs a
+    // spelling that does not depend on them.
+    iext.push_back(useX11Surface ? "VK_KHR_xlib_surface" : "VK_EXT_headless_surface");
     if (validation) { layers.push_back("VK_LAYER_KHRONOS_validation"); iext.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME); }
+    VkValidationFeatureEnableEXT validationEnables[] = {VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
+    VkValidationFeaturesEXT validationFeatures{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    validationFeatures.enabledValidationFeatureCount = 1;
+    validationFeatures.pEnabledValidationFeatures = validationEnables;
+    if (syncValidation) iext.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "fake_xplane";
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pNext = syncValidation ? &validationFeatures : nullptr;
     ici.pApplicationInfo = &app;
     ici.enabledLayerCount = uint32_t(layers.size()); ici.ppEnabledLayerNames = layers.data();
     ici.enabledExtensionCount = uint32_t(iext.size()); ici.ppEnabledExtensionNames = iext.data();
@@ -341,10 +399,35 @@ int main(int argc, char** argv)
     for (uint32_t i = 0; i < n; ++i)
         if ((fams[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (fams[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) { g.family = i; break; }
 
-    VkSurfaceKHR surface;
-    VkHeadlessSurfaceCreateInfoEXT hs{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
-    CHECK(reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateHeadlessSurfaceEXT"))(
-        g.instance, &hs, nullptr, &surface));
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+#ifdef FAKE_X11
+    Display* xdisplay = nullptr;
+    Window   xwindow  = 0;
+#endif
+#ifdef FAKE_X11
+    if (useX11Surface)
+    {
+        xdisplay = XOpenDisplay(nullptr);
+        if (!xdisplay) { fprintf(stderr, "cannot open DISPLAY\n"); return 77; }
+        const int screen = DefaultScreen(xdisplay);
+        XSetWindowAttributes wa{};
+        wa.override_redirect = True;  // no window manager, and the window is never mapped
+        // The swapchain extent must fit the window, so the window takes the display size.
+        xwindow = XCreateWindow(xdisplay, DefaultRootWindow(xdisplay), -1000, -1000, int(kDW), int(kDH), 0,
+                                DefaultDepth(xdisplay, screen), InputOutput, DefaultVisual(xdisplay, screen),
+                                CWOverrideRedirect, &wa);
+        VkXlibSurfaceCreateInfoKHR xs{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
+        xs.dpy = xdisplay; xs.window = xwindow;
+        CHECK(vkCreateXlibSurfaceKHR(g.instance, &xs, nullptr, &surface));
+    }
+    else
+#endif
+    {
+        VkHeadlessSurfaceCreateInfoEXT hs{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+        CHECK(reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateHeadlessSurfaceEXT"))(
+            g.instance, &hs, nullptr, &surface));
+    }
+
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = g.family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
@@ -354,6 +437,8 @@ int main(int argc, char** argv)
     CHECK(vkCreateDevice(g.physical, &dci, nullptr, &g.device));
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
 
+    VkSwapchainKHR swapchain;
+    std::vector<VkImage> swapImages;
     VkSurfaceCapabilitiesKHR caps;
     CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical, surface, &caps));
     vkGetPhysicalDeviceSurfaceFormatsKHR(g.physical, surface, &n, nullptr);
@@ -371,10 +456,9 @@ int main(int argc, char** argv)
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     sci.clipped = VK_TRUE;
-    VkSwapchainKHR swapchain;
     CHECK(vkCreateSwapchainKHR(g.device, &sci, nullptr, &swapchain));
     vkGetSwapchainImagesKHR(g.device, swapchain, &n, nullptr);
-    std::vector<VkImage> swapImages(n);
+    swapImages.resize(n);
     vkGetSwapchainImagesKHR(g.device, swapchain, &n, swapImages.data());
 
     // ---- X-Plane's shaders and descriptor interfaces.
@@ -409,9 +493,11 @@ int main(int argc, char** argv)
     VkDescriptorSetLayout easuSetLayout = setLayout({{0, VK_DESCRIPTOR_TYPE_SAMPLER, 1, CS, nullptr},
                                                      {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, CS, nullptr}, {2, ST, 1, CS, nullptr},
                                                      {3, UBD, 1, CS, nullptr}});
-    auto pipeline = [&](VkDescriptorSetLayout sl, VkShaderModule m, VkPipelineLayout& layout) {
+    auto pipeline = [&](VkDescriptorSetLayout sl, VkShaderModule m, VkPipelineLayout& layout, uint32_t pushBytes = 0) {
+        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1; pl.pSetLayouts = &sl;
+        pl.pushConstantRangeCount = pushBytes ? 1 : 0; pl.pPushConstantRanges = pushBytes ? &pr : nullptr;
         CHECK(vkCreatePipelineLayout(g.device, &pl, nullptr, &layout));
         VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         cp.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
@@ -433,6 +519,7 @@ int main(int argc, char** argv)
     Img pos = makeImage(g, VK_FORMAT_R32_SFLOAT, kRW, kRH, up | att, true);
     Img vel = makeImage(g, VK_FORMAT_R32_UINT, kRW, kRH, up | att, true);
     Img depth{};  // --raster: the depth/stencil buffer, sampled by SSR as gbuffer_pos / gbuffer_vel
+    Img reactiveScene{};
     VkImageView depthPosView = VK_NULL_HANDLE, stencilVelView = VK_NULL_HANDLE;
     if (rasterVert)
     {
@@ -446,6 +533,9 @@ int main(int argc, char** argv)
             CHECK(vkCreateImageView(g.device, &vi, nullptr, view));
         }
     }
+    if (reactiveSceneEnabled)
+        reactiveScene = makeImage(g, VK_FORMAT_R16G16B16A16_SFLOAT, kRW, kRH,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, false);
     Img mat = makeImage(g, VK_FORMAT_R8G8B8A8_UNORM, kRW, kRH, up, true);
     Img nrm = makeImage(g, VK_FORMAT_R8G8B8A8_UNORM, kRW, kRH, up, true);
     Img hiz = makeImage(g, VK_FORMAT_R32_SFLOAT, kRW, kRH, up, true);
@@ -472,9 +562,10 @@ int main(int argc, char** argv)
     smp.magFilter = smp.minFilter = VK_FILTER_NEAREST;
     CHECK(vkCreateSampler(g.device, &smp, nullptr, &nearest));
 
-    VkDescriptorPoolSize ps[] = {{CIS, 16}, {ST, 4}, {UB, 4}, {UBD, 8}, {VK_DESCRIPTOR_TYPE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}};
+    VkDescriptorPoolSize ps[] = {{CIS, 16}, {ST, 4}, {UB, 4}, {UBD, 8}, {VK_DESCRIPTOR_TYPE_SAMPLER, 2},
+                                 {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = 2; dpi.poolSizeCount = 6; dpi.pPoolSizes = ps;
+    dpi.maxSets = reactiveSceneEnabled ? 4 : 2; dpi.poolSizeCount = 7; dpi.pPoolSizes = ps;
     VkDescriptorPool pool;
     CHECK(vkCreateDescriptorPool(g.device, &dpi, nullptr, &pool));
     VkDescriptorSet ssrSet, easuSet;
@@ -519,6 +610,19 @@ int main(int argc, char** argv)
     VkFramebuffer gbufferFb = VK_NULL_HANDLE;
     VkPipeline rasterPipeline = VK_NULL_HANDLE;
     VkPipelineLayout rasterLayout = VK_NULL_HANDLE;
+    VkRenderPass reactiveOpaquePass = VK_NULL_HANDLE, reactiveBlendPass = VK_NULL_HANDLE;
+    VkFramebuffer reactiveOpaqueFb = VK_NULL_HANDLE, reactiveBlendFb = VK_NULL_HANDLE;
+    VkPipeline reactiveOpaquePipeline = VK_NULL_HANDLE, reactiveBlendPipeline = VK_NULL_HANDLE;
+    VkPipelineLayout reactiveLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout reactiveSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSet reactiveSet = VK_NULL_HANDLE;
+    Buf immediateUbo{};
+    Buf reactivePushResult{};
+    VkDescriptorSetLayout reactivePushSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSet reactivePushSet = VK_NULL_HANDLE;
+    VkPipelineLayout reactivePushLayout = VK_NULL_HANDLE;
+    VkPipeline reactivePushPipeline = VK_NULL_HANDLE;
+    constexpr uint32_t reactivePushValue = 0x12345678;
     std::vector<VkImageView> attachViews;
     if (rasterVert)
     {
@@ -601,6 +705,94 @@ int main(int argc, char** argv)
         gp.pRasterizationState = &rs; gp.pMultisampleState = &ms; gp.pDepthStencilState = &ds; gp.pColorBlendState = &cb2;
         gp.pDynamicState = &dsi; gp.layout = rasterLayout; gp.renderPass = gbufferPass;
         CHECK(vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &gp, nullptr, &rasterPipeline));
+        if (reactiveSceneEnabled)
+        {
+            reactivePushResult = makeBuffer(g, sizeof(uint32_t) * frames, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            std::memset(reactivePushResult.mapped, 0, reactivePushResult.size);
+            reactivePushSetLayout = setLayout({{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, CS, nullptr}});
+            const auto pushPath = (std::filesystem::path(rasterFrag).parent_path() / "reactive_push.comp.spv").string();
+            reactivePushPipeline = pipeline(reactivePushSetLayout, module(readSpv(pushPath.c_str())), reactivePushLayout, 128);
+            VkDescriptorSetAllocateInfo pa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            pa.descriptorPool = pool; pa.descriptorSetCount = 1; pa.pSetLayouts = &reactivePushSetLayout;
+            CHECK(vkAllocateDescriptorSets(g.device, &pa, &reactivePushSet));
+            VkDescriptorBufferInfo pbi{reactivePushResult.buffer, 0, reactivePushResult.size};
+            VkWriteDescriptorSet pw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            pw.dstSet = reactivePushSet; pw.dstBinding = 0; pw.descriptorCount = 1;
+            pw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; pw.pBufferInfo = &pbi;
+            vkUpdateDescriptorSets(g.device, 1, &pw, 0, nullptr);
+            immediateUbo = makeBuffer(g, sizeof(float) * 4, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            const float tint[4] = {0.95f, 0.35f, 0.12f, 0.3f};
+            std::memcpy(immediateUbo.mapped, tint, sizeof(tint));
+            reactiveSetLayout = setLayout({{0, UB, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}});
+            VkPipelineLayoutCreateInfo rpl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            rpl.setLayoutCount = 1; rpl.pSetLayouts = &reactiveSetLayout;
+            rpl.pushConstantRangeCount = 1; rpl.pPushConstantRanges = &pr;
+            CHECK(vkCreatePipelineLayout(g.device, &rpl, nullptr, &reactiveLayout));
+            VkDescriptorSetAllocateInfo ra{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ra.descriptorPool = pool; ra.descriptorSetCount = 1; ra.pSetLayouts = &reactiveSetLayout;
+            CHECK(vkAllocateDescriptorSets(g.device, &ra, &reactiveSet));
+            VkDescriptorBufferInfo rbi{immediateUbo.buffer, 0, sizeof(tint)};
+            VkWriteDescriptorSet rw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            rw.dstSet = reactiveSet; rw.dstBinding = 0; rw.descriptorCount = 1;
+            rw.descriptorType = UB; rw.pBufferInfo = &rbi;
+            vkUpdateDescriptorSets(g.device, 1, &rw, 0, nullptr);
+
+            const auto shaderPath = (std::filesystem::path(rasterFrag).parent_path() / "immediate.frag.spv").string();
+            VkShaderModule immediateFs = module(readSpv(shaderPath.c_str()));
+            VkPipelineShaderStageCreateInfo rst[2] = {st[0],
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, immediateFs, "main", nullptr}};
+            VkAttachmentDescription rad{};
+            rad.format = reactiveScene.format; rad.samples = VK_SAMPLE_COUNT_1_BIT;
+            rad.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; rad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            rad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; rad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            rad.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; rad.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference rar{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription rsp{}; rsp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            rsp.colorAttachmentCount = 1; rsp.pColorAttachments = &rar;
+            VkSubpassDependency rdeps[2]{};
+            rdeps[0].srcSubpass = VK_SUBPASS_EXTERNAL; rdeps[0].dstSubpass = 0;
+            rdeps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            rdeps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            rdeps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+            rdeps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            rdeps[1].srcSubpass = 0; rdeps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+            rdeps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            rdeps[1].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            rdeps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            rdeps[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+            VkRenderPassCreateInfo rrp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+            rrp.attachmentCount = 1; rrp.pAttachments = &rad; rrp.subpassCount = 1; rrp.pSubpasses = &rsp;
+            rrp.dependencyCount = 2; rrp.pDependencies = rdeps;
+            CHECK(vkCreateRenderPass(g.device, &rrp, nullptr, &reactiveOpaquePass));
+            rad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; rad.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            rrp.pAttachments = &rad;
+            CHECK(vkCreateRenderPass(g.device, &rrp, nullptr, &reactiveBlendPass));
+            VkFramebufferCreateInfo rfb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            rfb.attachmentCount = 1; rfb.pAttachments = &reactiveScene.view;
+            rfb.width = kRW; rfb.height = kRH; rfb.layers = 1;
+            rfb.renderPass = reactiveOpaquePass;
+            CHECK(vkCreateFramebuffer(g.device, &rfb, nullptr, &reactiveOpaqueFb));
+            rfb.renderPass = reactiveBlendPass;
+            CHECK(vkCreateFramebuffer(g.device, &rfb, nullptr, &reactiveBlendFb));
+            VkPipelineDepthStencilStateCreateInfo noDepth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+            gp.pDepthStencilState = &noDepth;
+            // Opaque pass with the plain scene shader, blended pass with the one whose OpNames carry
+            // u_immediate_data: that is how the layer picks the snapshot points (before the first
+            // immediate-effect pass, and at each blended pass after it).
+            gp.pStages = st; gp.layout = reactiveLayout; gp.renderPass = reactiveOpaquePass;
+            CHECK(vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &gp, nullptr, &reactiveOpaquePipeline));
+            cba[0].blendEnable = VK_TRUE;
+            cba[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cba[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba[0].colorBlendOp = VK_BLEND_OP_ADD;
+            cba[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cba[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba[0].alphaBlendOp = VK_BLEND_OP_ADD;
+            gp.pColorBlendState = &cb2; gp.pStages = rst; gp.renderPass = reactiveBlendPass;
+            CHECK(vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &gp, nullptr, &reactiveBlendPipeline));
+            cba[0].blendEnable = VK_FALSE;
+            gp.pStages = st; gp.pDepthStencilState = &ds; gp.layout = rasterLayout; gp.renderPass = gbufferPass;
+        }
         if (load > 0)
         {
             // The same shaders behind a layout with one dynamic-UBO set, as X-Plane's draws bind.
@@ -831,10 +1023,10 @@ int main(int argc, char** argv)
         const uint32_t ssrOffsets[2] = {uint32_t(slot * uboStride + 512), uint32_t(slot * uboStride + 1024)};
         const uint32_t easuOffset = uint32_t(slot * uboStride + 256);
 
-        uint32_t imageIndex;
+        uint32_t imageIndex = 0;
         CHECK(vkAcquireNextImageKHR(g.device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &imageIndex));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        bi.flags = cbFlags;
         CHECK(vkBeginCommandBuffer(cb, &bi));
         const auto loadT0 = std::chrono::steady_clock::now();
         if (!workers.empty())
@@ -932,6 +1124,40 @@ int main(int argc, char** argv)
                 vkCmdCopyImageToBuffer(cb, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, offScene[f - (frames - 2)].buffer, 1, &sc);
                 barrier(cb, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, RO);
             }
+            if (reactiveSceneEnabled)
+            {
+                VkClearValue sceneClear{};
+                VkRenderPassBeginInfo sceneRp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                sceneRp.renderArea = {{0, 0}, {kRW, kRH}};
+                sceneRp.clearValueCount = 1; sceneRp.pClearValues = &sceneClear;
+                sceneRp.renderPass = reactiveOpaquePass; sceneRp.framebuffer = reactiveOpaqueFb;
+                vkCmdBeginRenderPass(cb, &sceneRp, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdSetViewport(cb, 0, 1, &viewport);
+                vkCmdSetScissor(cb, 0, 1, &scissor);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, reactiveOpaquePipeline);
+                vkCmdPushConstants(cb, reactiveLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+                vkCmdDraw(cb, 12, 1, 0, 0);
+                vkCmdEndRenderPass(cb);
+
+                sceneRp.renderPass = reactiveBlendPass; sceneRp.framebuffer = reactiveBlendFb;
+                sceneRp.clearValueCount = 0; sceneRp.pClearValues = nullptr;
+                vkCmdBeginRenderPass(cb, &sceneRp, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdSetViewport(cb, 0, 1, &viewport);
+                vkCmdSetScissor(cb, 0, 1, &scissor);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, reactiveBlendPipeline);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, reactiveLayout, 0, 1, &reactiveSet, 0, nullptr);
+                vkCmdPushConstants(cb, reactiveLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+                vkCmdDraw(cb, 12, 1, 0, 0);
+                uint32_t pushValues[32]{};
+                pushValues[0] = uint32_t(f);
+                pushValues[1] = reactivePushValue + uint32_t(f);
+                pushValues[31] = reactivePushValue ^ uint32_t(f);
+                vkCmdPushConstants(cb, reactivePushLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushValues), pushValues);
+                vkCmdEndRenderPass(cb);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, reactivePushPipeline);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, reactivePushLayout, 0, 1, &reactivePushSet, 0, nullptr);
+                vkCmdDispatch(cb, uint32_t(f + 1), 1, 1);
+            }
         }
         else
         {
@@ -997,9 +1223,22 @@ int main(int argc, char** argv)
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = &acquired; si.pWaitDstStageMask = &waitStage;
-        si.commandBufferCount = split ? 2 : 1; si.pCommandBuffers = split ? order : &cbs[0];
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &rendered[imageIndex];
+        si.commandBufferCount = split ? 2 : 1; si.pCommandBuffers = split ? order : &cbs[0];
         CHECK(vkQueueSubmit(g.queue, 1, &si, fence));
+        if (doubleSubmit == f)  // one recording reaching the queue twice, as SIMULTANEOUS_USE allows
+        {
+            CHECK(vkWaitForFences(g.device, 1, &fence, VK_TRUE, UINT64_MAX));
+            // The replay carries no semaphore waits: the acquire it would wait on was consumed by the
+            // first submission, so waiting it again would stall the queue instead of testing anything.
+            VkSubmitInfo again{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            again.commandBufferCount = si.commandBufferCount; again.pCommandBuffers = si.pCommandBuffers;
+            // No fence: the first submission's fence is already signaled, and a signaled fence may not be
+            // submitted (VUID-vkQueueSubmit-fence-00063). Then drain the queue, so the replay does not
+            // overlap the next frame re-recording this buffer.
+            CHECK(vkQueueSubmit(g.queue, 1, &again, VK_NULL_HANDLE));
+            CHECK(vkQueueWaitIdle(g.queue));
+        }
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered[imageIndex];
         pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &imageIndex;
@@ -1046,8 +1285,15 @@ int main(int argc, char** argv)
         auto* b = reinterpret_cast<uint16_t*>(offScene[1].mapped);
         for (uint32_t k = 0; k < kRW * kRH * 4; ++k) offDiff = std::max(offDiff, double(std::fabs(fromHalf(a[k]) - fromHalf(b[k]))));
     }
-    printf("{\"fsr_off_frame_diff\":%g,\"zoom\":%.4f,\"psnr_wall\":%.3f,\"psnr_panel\":%.3f,\"validation_errors\":%d,\"frames\":%d,\"flip\":%s,\"device\":\"%s\"}\n", offDiff, zoom, pw, pp,
-           g_validationErrors, frames, flip ? "true" : "false", g.props.deviceName);
+    int reactivePushMismatches = 0;
+    if (reactiveSceneEnabled)
+    {
+        const auto* values = reinterpret_cast<const uint32_t*>(reactivePushResult.mapped);
+        for (int f = 0; f < frames; ++f)
+            if (values[f] != reactivePushValue + uint32_t(f)) ++reactivePushMismatches;
+    }
+    printf("{\"fsr_off_frame_diff\":%g,\"zoom\":%.4f,\"psnr_wall\":%.3f,\"psnr_panel\":%.3f,\"validation_errors\":%d,\"frames\":%d,\"flip\":%s,\"device\":\"%s\",\"reactive_push_mismatches\":%d}\n", offDiff, zoom, pw, pp,
+           g_validationErrors, frames, flip ? "true" : "false", g.props.deviceName, reactivePushMismatches);
 
     // Destroy everything this program created, so that any object the validation layer still
     // reports at vkDestroyDevice belongs to the FSR layer.
@@ -1074,7 +1320,7 @@ int main(int argc, char** argv)
     vkDestroyDescriptorPool(g.device, pool, nullptr);
     vkDestroySampler(g.device, sampler, nullptr);
     vkDestroySampler(g.device, nearest, nullptr);
-    for (Buf* b : {&staging, &readback, &ubo, &offScene[0], &offScene[1]})
+    for (Buf* b : {&staging, &readback, &ubo, &immediateUbo, &reactivePushResult, &offScene[0], &offScene[1]})
         if (b->buffer) { vkDestroyBuffer(g.device, b->buffer, nullptr); vkFreeMemory(g.device, b->memory, nullptr); }
     for (Img* im : {&color, &pos, &vel, &mat, &nrm, &hiz, &ssrHistory, &brdf, &ssrOut, &easuOut})
     {
@@ -1096,6 +1342,23 @@ int main(int argc, char** argv)
     for (auto m : modules) vkDestroyShaderModule(g.device, m, nullptr);
     if (rasterVert)
     {
+        if (reactiveSceneEnabled)
+        {
+            vkDestroyPipeline(g.device, reactivePushPipeline, nullptr);
+            vkDestroyPipelineLayout(g.device, reactivePushLayout, nullptr);
+            vkDestroyDescriptorSetLayout(g.device, reactivePushSetLayout, nullptr);
+            vkDestroyPipeline(g.device, reactiveOpaquePipeline, nullptr);
+            vkDestroyPipeline(g.device, reactiveBlendPipeline, nullptr);
+            vkDestroyPipelineLayout(g.device, reactiveLayout, nullptr);
+            vkDestroyDescriptorSetLayout(g.device, reactiveSetLayout, nullptr);
+            vkDestroyFramebuffer(g.device, reactiveOpaqueFb, nullptr);
+            vkDestroyFramebuffer(g.device, reactiveBlendFb, nullptr);
+            vkDestroyRenderPass(g.device, reactiveOpaquePass, nullptr);
+            vkDestroyRenderPass(g.device, reactiveBlendPass, nullptr);
+            vkDestroyImageView(g.device, reactiveScene.view, nullptr);
+            vkDestroyImage(g.device, reactiveScene.image, nullptr);
+            vkFreeMemory(g.device, reactiveScene.memory, nullptr);
+        }
         vkDestroyPipeline(g.device, rasterPipeline, nullptr);
         if (loadPipeline) vkDestroyPipeline(g.device, loadPipeline, nullptr);
         if (loadLayout) vkDestroyPipelineLayout(g.device, loadLayout, nullptr);
@@ -1115,6 +1378,10 @@ int main(int argc, char** argv)
     vkDestroySwapchainKHR(g.device, swapchain, nullptr);
     vkDestroyDevice(g.device, nullptr);  // the layer's engine is destroyed here
     vkDestroySurfaceKHR(g.instance, surface, nullptr);
+#ifdef FAKE_X11
+    if (xwindow) XDestroyWindow(xdisplay, xwindow);
+    if (xdisplay) XCloseDisplay(xdisplay);
+#endif
     if (g.messenger)
         reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g.instance, "vkDestroyDebugUtilsMessengerEXT"))(
             g.instance, g.messenger, nullptr);

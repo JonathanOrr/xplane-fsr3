@@ -5,6 +5,23 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Vulkan REQUIRED)
+
+# layer.cpp uses the core Vulkan 1.4 spelling VkBindDescriptorSetsInfo, which older header packages
+# predate (Ubuntu 24.04's libvulkan-dev, Vulkan-Headers 1.3.275, does). Say so where it is noticed.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${Vulkan_INCLUDE_DIRS})
+check_cxx_source_compiles("
+#include <vulkan/vulkan.h>
+int main() { VkBindDescriptorSetsInfo i{}; i.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO; return i.descriptorSetCount; }
+" HAVE_BIND_DESCRIPTOR_SETS2)
+unset(CMAKE_REQUIRED_INCLUDES)
+if(NOT HAVE_BIND_DESCRIPTOR_SETS2)
+    message(FATAL_ERROR
+        "The Vulkan headers found here (${Vulkan_INCLUDE_DIRS}) do not declare VkBindDescriptorSetsInfo,"
+        " which src/layer.cpp needs. Install Vulkan-Headers from the LunarG apt repository; only the"
+        " compiler needs them, the layer runs against any loader.")
+endif()
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(GLSLANG glslangValidator REQUIRED)
 
@@ -28,12 +45,15 @@ compile_shader(inputs_2d inputs.comp -DINPUT_ARRAY=0)
 compile_shader(inputs_array inputs.comp -DINPUT_ARRAY=1)
 compile_shader(copy_in copy_in.comp)
 compile_shader(copy_out copy_out.comp)
+compile_shader(snapshot snapshot.comp)
+compile_shader(mask_gate mask_gate.comp)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/layer_shaders.h
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py ${CMAKE_CURRENT_BINARY_DIR}/layer_shaders.h
             kInputs2D=${SPV_DIR}/inputs_2d.spv kInputsArray=${SPV_DIR}/inputs_array.spv
-            kCopyIn=${SPV_DIR}/copy_in.spv kCopyOut=${SPV_DIR}/copy_out.spv
-    DEPENDS tools/embed_spirv.py ${SPV_DIR}/inputs_2d.spv ${SPV_DIR}/inputs_array.spv ${SPV_DIR}/copy_in.spv ${SPV_DIR}/copy_out.spv
+            kCopyIn=${SPV_DIR}/copy_in.spv kCopyOut=${SPV_DIR}/copy_out.spv kSnapshot=${SPV_DIR}/snapshot.spv
+            kMaskGate=${SPV_DIR}/mask_gate.spv
+    DEPENDS tools/embed_spirv.py ${SPV_DIR}/inputs_2d.spv ${SPV_DIR}/inputs_array.spv ${SPV_DIR}/copy_in.spv ${SPV_DIR}/copy_out.spv ${SPV_DIR}/snapshot.spv ${SPV_DIR}/mask_gate.spv
     VERBATIM)
 
 add_library(VkLayer_xplane_fsr3 SHARED src/layer.cpp src/engine.cpp src/shader_classify.cpp
@@ -67,6 +87,13 @@ set_tests_properties(shader_classify PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME portable COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_portable.py $<TARGET_FILE:VkLayer_xplane_fsr3>)
 add_executable(fake_xplane tests/fake_xplane.cpp)
 target_link_libraries(fake_xplane PRIVATE Vulkan::Vulkan pthread)
+# A surface for the swapchain: VK_EXT_headless_surface is not implemented by every driver (NVIDIA
+# does not), so with X11 available the harness can also test on those.
+find_package(X11 QUIET)
+if(X11_X11_LIB)
+    target_compile_definitions(fake_xplane PRIVATE FAKE_X11)
+    target_link_libraries(fake_xplane PRIVATE ${X11_X11_LIB})
+endif()
 target_compile_options(fake_xplane PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 # Extract the two shaders the harness needs from the installed archives (read only).
 add_custom_command(
@@ -86,7 +113,11 @@ if(FSR3_TEST_GPU)  # defined in ../fsr3-linux
 endif()
 # Raster G-buffer shaders for fake_xplane --raster.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv
+                          ${CMAKE_CURRENT_BINARY_DIR}/xp/immediate.frag.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/reactive_push.comp.spv
     COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/gbuffer.vert -o ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv
     COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/gbuffer.frag -o ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv
-    DEPENDS tests/gbuffer.vert tests/gbuffer.frag VERBATIM)
-add_custom_target(test_shaders ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv)
+    COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/immediate.frag -o ${CMAKE_CURRENT_BINARY_DIR}/xp/immediate.frag.spv
+    COMMAND ${GLSLANG} -V ${CMAKE_CURRENT_SOURCE_DIR}/tests/reactive_push.comp -o ${CMAKE_CURRENT_BINARY_DIR}/xp/reactive_push.comp.spv
+    DEPENDS tests/gbuffer.vert tests/gbuffer.frag tests/immediate.frag tests/reactive_push.comp VERBATIM)
+add_custom_target(test_shaders ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.vert.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/gbuffer.frag.spv
+    ${CMAKE_CURRENT_BINARY_DIR}/xp/immediate.frag.spv ${CMAKE_CURRENT_BINARY_DIR}/xp/reactive_push.comp.spv)
