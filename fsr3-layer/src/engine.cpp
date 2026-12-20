@@ -318,7 +318,8 @@ struct Engine::Impl {
         // tens of milliseconds of GPU time per frame. The CPU reads a copy made at the end of the pass.
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size  = kFrames * kTelemetryStride;
-        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        // TRANSFER_DST as well: each frame's slot is zeroed with vkCmdFillBuffer before the pass writes it.
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         check(vkCreateBuffer(device, &bi, nullptr, &telemetryBuffer), "vkCreateBuffer");
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(device, telemetryBuffer, &req);

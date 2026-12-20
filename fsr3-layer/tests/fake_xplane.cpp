@@ -325,7 +325,8 @@ int main(int argc, char** argv)
         else if (!std::strcmp(argv[i], "--double-submit") && i + 1 < argc)
         {
             doubleSubmit = atoi(argv[++i]);
-            cbFlags |= VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;  // replaying needs the flag
+            cbFlags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;  // replaying needs the flag, and a
+            // primary command buffer may not ask for it together with ONE_TIME_SUBMIT.
         }
     }
     const char* deviceName = getenv("FAKE_DEVICE") ? getenv("FAKE_DEVICE") : "llvmpipe";
