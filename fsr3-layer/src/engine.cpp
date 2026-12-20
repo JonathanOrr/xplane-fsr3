@@ -464,10 +464,14 @@ struct Engine::Impl {
     // the EASU constants of the same record.
     void copyTelemetry(VkCommandBuffer cmd, uint32_t slot)
     {
+        // The record is copied into one staging slot twice per frame, once after the inputs pass and
+        // once after copy_in, so the barrier orders this copy against the previous one as well: both
+        // sides name the transfer write, not only the shader's access.
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         const VkDeviceSize off = slot * VkDeviceSize(kTelemetryStride);
         const VkBufferCopy   cp{off, off, kTelemetryStride};
         vkCmdCopyBuffer(cmd, telemetryBuffer, telemetryStaging, 1, &cp);
