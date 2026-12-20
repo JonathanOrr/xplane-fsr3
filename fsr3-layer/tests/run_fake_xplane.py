@@ -45,11 +45,18 @@ frames = '48'
 def run(case, extra_env, args, out, validate=True):
     env = dict(os.environ, FAKE_DEVICE=device, XP_FSR3_OUTPUT=str(out))
     env.pop('XP_FSR3', None)
+    env.pop('XP_FSR3_REACTIVE', None)
+    env.pop('FAKE_SYNC_VALIDATION', None)
     env.pop('VK_INSTANCE_LAYERS', None)
     paths = [str(build)]
-    if validate and validation.exists():
+    distro_validation = Path('/usr/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json')
+    if validate and (validation.exists() or distro_validation.exists()):
         env['FAKE_VALIDATION'] = '1'
-        paths.append(str(validation))
+        # Synchronization validation, not only the API checks: it is the one that looks at whether the
+        # layer's barriers really order what they touch.
+        env['FAKE_SYNC_VALIDATION'] = '1'
+        if validation.exists():
+            paths.append(str(validation))
     env['VK_ADD_LAYER_PATH'] = ':'.join(paths)
     env.update(extra_env)
     p = subprocess.run([str(build / 'fake_xplane'), str(build / 'xp/ssr_deferred_1.spv'), str(build / 'xp/fsr_4.spv'),
