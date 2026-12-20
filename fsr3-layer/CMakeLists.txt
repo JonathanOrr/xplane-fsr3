@@ -1,10 +1,27 @@
 # VK_LAYER_XPLANE_fsr3: AMD FSR 3.1 in place of X-Plane 12's FSR 1 EASU pass. See README.md.
 cmake_minimum_required(VERSION 3.20)
-project(xp_fsr3_layer VERSION 0.1.3 LANGUAGES CXX C)
+project(xp_fsr3_layer VERSION 0.1.2 LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Vulkan REQUIRED)
+
+# layer.cpp uses the core Vulkan 1.4 spelling VkBindDescriptorSetsInfo, which older header packages
+# predate (Ubuntu 24.04's libvulkan-dev, Vulkan-Headers 1.3.275, does). Say so where it is noticed.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${Vulkan_INCLUDE_DIRS})
+check_cxx_source_compiles("
+#include <vulkan/vulkan.h>
+int main() { VkBindDescriptorSetsInfo i{}; i.sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO; return i.descriptorSetCount; }
+" HAVE_BIND_DESCRIPTOR_SETS2)
+unset(CMAKE_REQUIRED_INCLUDES)
+if(NOT HAVE_BIND_DESCRIPTOR_SETS2)
+    message(FATAL_ERROR
+        "The Vulkan headers found here (${Vulkan_INCLUDE_DIRS}) do not declare VkBindDescriptorSetsInfo,"
+        " which src/layer.cpp needs. Install Vulkan-Headers from the LunarG apt repository; only the"
+        " compiler needs them, the layer runs against any loader.")
+endif()
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(GLSLANG glslangValidator REQUIRED)
 

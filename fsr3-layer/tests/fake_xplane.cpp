@@ -347,7 +347,10 @@ int main(int argc, char** argv)
     }
     std::vector<const char*> layers, iext;
     iext.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-    iext.push_back(useX11Surface ? VK_KHR_XLIB_SURFACE_EXTENSION_NAME : "VK_EXT_headless_surface");
+    // The literal, not VK_KHR_XLIB_SURFACE_EXTENSION_NAME: this line is outside the FAKE_X11 guard, and
+    // that macro is what brings the header declaring it in, so a build without the X11 headers needs a
+    // spelling that does not depend on them.
+    iext.push_back(useX11Surface ? "VK_KHR_xlib_surface" : "VK_EXT_headless_surface");
     if (validation) { layers.push_back("VK_LAYER_KHRONOS_validation"); iext.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME); }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "fake_xplane";

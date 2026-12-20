@@ -527,11 +527,13 @@ struct Engine::Impl {
             vkCmdFillBuffer(cmd, telemetryBuffer, tSlot * VkDeviceSize(kTelemetryStride), kTelemetryStride, 0);
             telemetryCleared = tSlot;
         }
-        // The previous inputs pass wrote ProjHistory (read now) and read the slot written now.
+        // The previous inputs pass wrote ProjHistory (read now) and read the slot written now, and the
+        // fill above wrote that slot from the transfer stage.
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
                              nullptr);
         // Last frame's FSR read these images: execution dependency only (write-after-read).
         barrier(cmd, depth, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);

@@ -297,9 +297,16 @@ struct BoundSet {
 };
 struct Command {
     bool                     known = true;  // false after a binding command this layer does not decode
-    // The usage flags of the begin that started this recording. ONE_TIME_SUBMIT alone is a promise the
-    // layer used to take at face value; see vkBeginCommandBuffer and noteSubmissions.
+    // The usage flags of the begin that started this recording. What they can and cannot prove, for a
+    // primary and for a secondary, is in vkBeginCommandBuffer, collect() and noteSubmissions.
     VkCommandBufferUsageFlags usage = 0;
+    // Allocated at secondary level, and kept across the recording resets below: a submit names only
+    // primaries, so collect() can never see a secondary replayed by vkCmdExecuteCommands. See collect().
+    bool                     secondary = false;
+    // Reached a queue since the last begin or reset. A recording that is re-recorded and submitted
+    // again is a new recording, so at submit time this can only have been set by an earlier submission
+    // of the recording now being submitted: that is a replay, however long ago the first was.
+    bool                     submitted = false;
     VkPipeline               pipeline{};
     ShaderRole               role = ShaderRole::None;  // of the bound compute pipeline
     std::array<BoundSet, kMaxBoundSets> bound{};       // compute set numbers 0..7
@@ -446,7 +453,6 @@ struct Device {
     std::atomic<uint64_t>    layerRefusals{0}, layerRefusalLogged{0};  // SSR/EASU dispatches refused here, before the engine
     std::string              layerRefusalReason;       // under guard: newest refusal reason
     std::string              steppedAsideReason;       // under guard: non-empty once the layer leaves every pass alone
-    std::vector<uint64_t>    recentRecordings;         // under guard: recordings that reached a queue, newest first
     // Observation for the first live run (all modes): can main-scene passes be jittered at all?
     std::atomic<uint64_t>    mainPasses{0}, mainViewportSets{0}, mainStaticBinds{0}, mainDynamicBinds{0};
     // Presents, under guard.
@@ -687,8 +693,11 @@ std::string boundIssue(Device& d, VkCommandBuffer cmd, ShaderRole want, Bound& o
 {
     Command* c = findCommand(d, cmd);
     if (!c) return "untracked_command_buffer";
-    // No rule about the usage flags here: SIMULTANEOUS_USE only permits replaying a recording, and
-    // noteSubmissions notices it if that actually happens. See vkBeginCommandBuffer.
+    // Secondaries keep the rule this layer started with: a submit names only primaries, so a secondary
+    // that vkCmdExecuteCommands runs twice never reaches noteSubmissions, and the usage flags are all
+    // that can be asked of it. Primaries have no rule here: SIMULTANEOUS_USE only permits replaying a
+    // recording, and noteSubmissions notices it if that actually happens. See vkBeginCommandBuffer.
+    if (c->secondary && !(c->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) return "command_buffer_not_one_time_submit";
     if (!d.steppedAsideReason.empty()) return d.steppedAsideReason;
     if (!c->known) return "untracked_binding_command";
     if (!d.pipelines.get(id(c->pipeline), out.pipeline) || out.pipeline.role != want) return "role";
@@ -1306,10 +1315,13 @@ EXPORT VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice h, const VkCommandB
     if (r == VK_SUCCESS)
     {
         // Reset in place, never replaced: a thread's t_command may point at an existing entry.
+        // The level is recorded here, where it is known, and survives every later reset.
+        const bool secondary = ci->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
         for (uint32_t j = 0; j < ci->commandBufferCount; ++j)
-            d->commands.upsert(id(out[j]), [](std::unique_ptr<Command>& p) {
+            d->commands.upsert(id(out[j]), [secondary](std::unique_ptr<Command>& p) {
                 if (p) *p = Command{};
                 else p = std::make_unique<Command>();
+                p->secondary = secondary;
             });
         d->pools.upsert(id(ci->commandPool), [&](std::vector<uint64_t>& v) {
             for (uint32_t j = 0; j < ci->commandBufferCount; ++j) v.push_back(id(out[j]));
@@ -1344,7 +1356,8 @@ EXPORT VkResult VKAPI_CALL vkResetCommandPool(VkDevice h, VkCommandPool pool, Vk
     {
         std::vector<uint64_t> ids;
         d->pools.get(id(pool), ids);
-        for (auto x : ids) d->commands.with(x, [](std::unique_ptr<Command>& c) { if (c) *c = Command{}; });
+        // Reset in place, keeping the level: the buffers are still alive and still secondaries.
+        for (auto x : ids) d->commands.with(x, [](std::unique_ptr<Command>& c) { if (c) { const bool s = c->secondary; *c = Command{}; c->secondary = s; } });
     }
     return r;
 }
@@ -1354,18 +1367,24 @@ EXPORT VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer cmd, const VkCom
     auto r = NEXT(d, vkBeginCommandBuffer)(cmd, ci);
     if (r == VK_SUCCESS)
     {
-        Command& c     = command(*d, cmd);
+        Command& c = command(*d, cmd);
+        // A begin starts a new recording, which clears whether the previous one reached a queue: a
+        // recording that is re-recorded and submitted again is legal and is a new recording to the
+        // layer. What survives the begin is only the level the buffer was allocated at.
+        const bool secondary = c.secondary;
         c              = Command{};
         c.usage        = ci->flags;
+        c.secondary    = secondary;
         c.recording    = d->nextRecording.fetch_add(1, std::memory_order_relaxed) + 1;
         // FidelityFX rotates its descriptor sets and constants per dispatch, and the layer's depth and
         // motion vectors are one pair of images rather than a ring, so a recording the layer wrote into
-        // must reach the queue exactly once. That is checked where the layer can see it, at submission
-        // (noteSubmissions), rather than from these flags, because X-Plane does not use them
-        // consistently: 12.4.4-b4 with RADV passes ONE_TIME_SUBMIT, 12.4.4-r2 with the NVIDIA driver
-        // passes SIMULTANEOUS_USE on every buffer and still submits each recording once, so refusing
-        // that flag kept FSR 3.1 off on every NVIDIA machine. A buffer that promises ONE_TIME_SUBMIT is
-        // still believed, as it always was; for the rest the layer counts the submissions itself.
+        // must reach the queue exactly once. For the primary buffers that carry the frame, that is
+        // checked where the layer can see it, at submission (noteSubmissions), rather than from these
+        // flags, because X-Plane does not use them consistently: 12.4.4-b4 with RADV passes
+        // ONE_TIME_SUBMIT, 12.4.4-r2 with the NVIDIA driver passes SIMULTANEOUS_USE on every buffer and
+        // still submits each recording once, so refusing that flag kept FSR 3.1 off on every NVIDIA
+        // machine. Secondary buffers keep the old rule (boundIssue): a submit names only primaries, so
+        // a secondary replayed by vkCmdExecuteCommands is invisible to the layer at submission.
         if (ci->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ++d->simultaneousUseBinds;
     }
     return r;
@@ -1374,7 +1393,7 @@ EXPORT VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer cmd, VkCommandBu
 {
     HOOK_SCOPE(vkResetCommandBuffer); auto d = device(cmd);
     auto r = NEXT(d, vkResetCommandBuffer)(cmd, flags);
-    if (r == VK_SUCCESS) command(*d, cmd) = Command{};
+    if (r == VK_SUCCESS) d->commands.with(id(cmd), [](std::unique_ptr<Command>& c) { if (c) { const bool s = c->secondary; *c = Command{}; c->secondary = s; } });
     return r;
 }
 EXPORT void VKAPI_CALL vkCmdBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline)
@@ -1523,33 +1542,31 @@ static void profileReport(Device& d, std::chrono::steady_clock::time_point now)
 // Submission order of the command buffers that wrote or read the layer's input images (engine
 // onSubmitted), reported after the driver accepted the submission. What to report is copied before
 // the call: once submitted, a command buffer may complete and be re-recorded by another thread.
-struct Submitted { uint64_t recording; std::vector<xpfsr::InputsEvent> inputs; bool promised; };
+struct Submitted { uint64_t recording; std::vector<xpfsr::InputsEvent> inputs; bool replay; };
 static void collect(Device& d, VkCommandBuffer cb, std::vector<Submitted>& out)
 {
-    const Command* c = findCommand(d, cb);
-    if (!c || c->inputs.empty()) return;
-    const bool simul = (c->usage & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
-    const bool one   = (c->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
-    out.push_back({c->recording, c->inputs, one && !simul});
+    // In one shard step: the flag's read and set have to be atomic against another queue submitting
+    // the same SIMULTANEOUS_USE buffer at the same time, and both meet in this shard.
+    d.commands.with(id(cb), [&](std::unique_ptr<Command>& p)
+    {
+        if (!p || p->inputs.empty()) return;
+        const bool replay = p->submitted;
+        p->submitted = true;
+        out.push_back({p->recording, p->inputs, replay});
+    });
 }
-// What a submission does to the layer's rule that a recording it wrote into runs once. Buffers that
-// promised ONE_TIME_SUBMIT are taken at their word, as before; the others are remembered by recording
-// id, which is new at every vkBeginCommandBuffer, so replaying one recording is what counts twice.
-// If an application does replay one, the layer leaves every later pass to X-Plane for the rest of the
-// session: its constants and its single depth/motion pair are what the replay would run with. It says
-// so through the normal refusal path and destroys nothing, since the engine's objects are only safe to
-// destroy once the device is idle, which is not true in the middle of a flight.
+// What a submission does to the layer's rule that a recording it wrote into runs once: the recording
+// carries a flag that its first submission sets, so a second submission of it is a replay however far
+// apart the two are. That cannot be stopped: by the time it is seen the layer's commands are already in
+// the recording, and dropping the buffer from the submit would break X-Plane's frame. So the layer
+// leaves every later pass to X-Plane for the rest of the session instead of destroying anything, since
+// its constants and its single depth/motion pair are what the replay ran with, and the engine's objects
+// are only safe to destroy once the device is idle, which is not true in the middle of a flight.
 static void noteSubmissions(Device& d, const std::vector<Submitted>& submitted)
 {
     for (const Submitted& s : submitted)
     {
-        if (s.promised) continue;
-        if (std::find(d.recentRecordings.begin(), d.recentRecordings.end(), s.recording) == d.recentRecordings.end())
-        {
-            d.recentRecordings.push_back(s.recording);
-            if (d.recentRecordings.size() > 128) d.recentRecordings.erase(d.recentRecordings.begin(), d.recentRecordings.begin() + 64);
-            continue;
-        }
+        if (!s.replay) continue;
         if (!d.steppedAsideReason.empty()) return;
         d.steppedAsideReason = "command_buffer_submitted_twice";
         event("stepped_aside", "\"reason\":\"command_buffer_submitted_twice\",\"recording\":" + std::to_string(s.recording));
